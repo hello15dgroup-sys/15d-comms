@@ -771,7 +771,7 @@ export default {
         await supabaseWrite(env,"comms_conversation_audit","","POST",{
           conversation_id:conversation.id,mission_id:conversation.mission_id||null,orm_identity:conversation.orm_identity||null,
           action:"ICC_ENTERED",actor_user_id:principal.sub,actor_staff_id:principal.actor_id,
-          reason:"ICC entered the mission conversation for oversight.",metadata:{channel_type:conversation.channel_type}
+          reason:"ICC entered the conversation for oversight.",metadata:{channel_type:conversation.channel_type,scope_type:conversation.scope_type}
         },"return=minimal");
         return json({success:true,conversation_id:conversation.id,role:"ICC_OVERSIGHT"},200,headers);
       }
