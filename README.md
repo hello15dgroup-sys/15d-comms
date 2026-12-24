@@ -59,7 +59,7 @@ Deploy the standalone Worker through the Cloudflare dashboard's GitHub integrati
 
 ## Supabase setup
 
-The base `comms/schema.sql` creates the conversation directory, membership tables and append-only audit table, enables RLS, and revokes direct browser access. The topology/oversight migration in `supabase/migrations/20261224080000_comms_channel_topology_and_icc_oversight.sql` has been applied to the shared Supabase project. The Worker accesses these tables using the server-only service-role key.
+The base `comms/schema.sql` creates the conversation directory, membership tables and append-only audit table, enables RLS, and revokes direct browser access. The topology/oversight migration in `supabase/migrations/20261224081504_comms_channel_topology_and_icc_oversight.sql` has been applied to the shared Supabase project. The Worker accesses these tables using the server-only service-role key.
 
 ## Deploy
 
