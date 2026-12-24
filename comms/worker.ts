@@ -389,9 +389,6 @@ export class ConversationRoomDO implements DurableObject {
     if(!attachment?.actor||!attachment.conversation_id) { ws.close(4401,"Session context unavailable"); return; }
     if(typeof message!=="string"||message.length>12000) { ws.send(JSON.stringify({type:"ERROR",code:"MESSAGE_INVALID"})); return; }
     let data:any; try{data=JSON.parse(message)}catch{ws.send(JSON.stringify({type:"ERROR",code:"INVALID_JSON"}));return;}
-    if(data.type==="typing") {
-      this.broadcast({type:"TYPING",actor_id:attachment.actor.actor_id,actor_type:attachment.actor.actor_type,active:Boolean(data.active)},ws); return;
-    }
     if(data.type!=="message"||typeof data.text!=="string"||!data.text.trim()||data.text.length>8000||typeof data.client_message_id!=="string"||data.client_message_id.length>100) {
       ws.send(JSON.stringify({type:"ERROR",code:"MESSAGE_INVALID"})); return;
     }
@@ -400,6 +397,9 @@ export class ConversationRoomDO implements DurableObject {
     if(!conversation||conversation.status!=="ACTIVE"){ws.close(4403,"Conversation is not active");return;}
     const membership=await supabaseRows<Membership>(this.env,"comms_conversation_memberships",`select=id,status&conversation_id=eq.${encodeURIComponent(attachment.conversation_id)}&user_id=eq.${encodeURIComponent(attachment.actor.sub)}&actor_type=eq.${attachment.actor.actor_type}&actor_id=eq.${encodeURIComponent(attachment.actor.actor_id)}&status=eq.ACTIVE&limit=1`).catch(()=>[]);
     if(!membership.length){ws.close(4403,"Membership revoked");return;}
+    if(data.type==="typing") {
+      this.broadcast({type:"TYPING",actor_id:attachment.actor.actor_id,actor_type:attachment.actor.actor_type,active:Boolean(data.active)},ws); return;
+    }
     const id=uuid(), createdAt=new Date().toISOString();
     this.state.storage.sql.exec("INSERT OR IGNORE INTO messages (id,client_message_id,conversation_id,user_id,actor_type,actor_id,body,created_at) VALUES (?,?,?,?,?,?,?,?)",id,data.client_message_id,attachment.conversation_id,attachment.actor.sub,attachment.actor.actor_type,attachment.actor.actor_id,data.text.trim(),createdAt);
     const saved=this.state.storage.sql.exec("SELECT seq,id,client_message_id,user_id,actor_type,actor_id,body,created_at FROM messages WHERE conversation_id=? AND user_id=? AND client_message_id=? LIMIT 1",attachment.conversation_id,attachment.actor.sub,data.client_message_id).toArray()[0];
@@ -551,7 +551,7 @@ export default {
         `select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity,created_at,updated_at&scope_type=eq.MISSION&mission_id=eq.${encodeURIComponent(missionId)}&limit=20`);
       return json({success:true,conversations},200,headers);
     }
-    const oversightMatch=url.pathname.match(/^\\/v1\\/oversight\\/conversations\\/([0-9a-f-]+)\\/(enter|status)$/i);
+    const oversightMatch=url.pathname.match(/^\/v1\/oversight\/conversations\/([0-9a-f-]+)\/(enter|status)$/i);
     if(oversightMatch){
       const principal=await authenticate(request,env);
       if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
@@ -560,7 +560,6 @@ export default {
       const conversation=await getConversation(env,oversightMatch[1]);
       if(!conversation||conversation.scope_type!=="MISSION")return fail(404,"CONVERSATION_NOT_FOUND","Mission conversation not found.");
       if(oversightMatch[2]==="enter"&&request.method==="POST"){
-        if(conversation.status==="CLOSED")return fail(409,"CONVERSATION_CLOSED","A closed conversation cannot be entered.");
         const memberRows=await supabaseRows<any>(env,"comms_conversation_memberships",
           `select=id,status&conversation_id=eq.${conversation.id}&user_id=eq.${encodeURIComponent(principal.sub)}&actor_type=eq.ICC&actor_id=eq.${encodeURIComponent(principal.actor_id)}&limit=1`);
         if(!memberRows.length){
@@ -629,7 +628,7 @@ export default {
     const historyMatch=url.pathname.match(/^\/v1\/conversations\/([0-9a-f-]+)\/messages$/i);
     if(historyMatch&&request.method==="GET"){
       const principal=await authenticate(request,env);if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
-      const conversation=await getConversation(env,historyMatch[1]);if(!conversation||conversation.status!=="ACTIVE")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
+      const conversation=await getConversation(env,historyMatch[1]);if(!conversation)return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
       const resolved=await resolveMembership(env,conversation,principal);
       if(!resolved)return fail(403,"CONVERSATION_ACCESS_DENIED","You are not an active participant.");
       if(conversation.status!=="ACTIVE"&&resolved.actor.actor_type!=="ICC")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
