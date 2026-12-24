@@ -12,7 +12,7 @@ create table if not exists public.comms_conversations (
     'ORM_DIRECT',
     'MISSION_ICC_PROTOCOL',
     'MISSION_CLIENT_ICC',
-    'MISSION_CLIENT_ICC_PROTOCOL'
+    'MISSION_CLIENT_PROTOCOL'
   )),
   mission_id text,
   orm_identity text,
@@ -36,7 +36,7 @@ create table if not exists public.comms_conversations (
       and channel_type in (
         'MISSION_ICC_PROTOCOL',
         'MISSION_CLIENT_ICC',
-        'MISSION_CLIENT_ICC_PROTOCOL'
+        'MISSION_CLIENT_PROTOCOL'
       )
     )
   ),
@@ -57,7 +57,7 @@ create table if not exists public.comms_conversations (
         case channel_type
           when 'MISSION_ICC_PROTOCOL' then 'icc-protocol'
           when 'MISSION_CLIENT_ICC' then 'client-icc'
-          when 'MISSION_CLIENT_ICC_PROTOCOL' then 'client-icc-protocol'
+          when 'MISSION_CLIENT_PROTOCOL' then 'client-protocol'
           else 'invalid'
         end
     )
@@ -94,15 +94,62 @@ create index if not exists comms_membership_conversation_active_idx
 create index if not exists comms_conversation_scope_idx
   on public.comms_conversations (scope_type, scope_key, status);
 
+-- Append-only record of ICC intervention in mission conversations.
+create table if not exists public.comms_conversation_audit (
+  id uuid primary key default gen_random_uuid(),
+  conversation_id uuid not null references public.comms_conversations(id) on delete restrict,
+  mission_id text,
+  orm_identity text,
+  action text not null check (action in (
+    'ICC_ENTERED', 'CHAT_SUSPENDED', 'CHAT_RESUMED', 'CHAT_CLOSED'
+  )),
+  actor_user_id text not null,
+  actor_staff_id text not null,
+  reason text,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  constraint comms_audit_scope_exactly_one check (
+    (mission_id is not null and orm_identity is null)
+    or (mission_id is null and orm_identity is not null)
+  )
+);
+
+create index if not exists comms_audit_mission_created_idx
+  on public.comms_conversation_audit (mission_id, created_at desc)
+  where mission_id is not null;
+create index if not exists comms_audit_orm_created_idx
+  on public.comms_conversation_audit (orm_identity, created_at desc)
+  where orm_identity is not null;
+create index if not exists comms_audit_conversation_created_idx
+  on public.comms_conversation_audit (conversation_id, created_at desc);
+
+create or replace function public.reject_comms_audit_mutation()
+returns trigger
+language plpgsql
+set search_path = ''
+as $
+begin
+  raise exception 'Communications audit records are append-only';
+end;
+$;
+revoke all on function public.reject_comms_audit_mutation() from public, anon, authenticated;
+drop trigger if exists comms_audit_append_only on public.comms_conversation_audit;
+create trigger comms_audit_append_only
+before update or delete on public.comms_conversation_audit
+for each row execute function public.reject_comms_audit_mutation();
+
 alter table public.comms_conversations enable row level security;
 alter table public.comms_conversation_memberships enable row level security;
+alter table public.comms_conversation_audit enable row level security;
 
 -- No direct browser table access. The communications Worker mediates access
 -- after validating the issuer assertion and active conversation membership.
 revoke all on public.comms_conversations from public, anon, authenticated;
 revoke all on public.comms_conversation_memberships from public, anon, authenticated;
+revoke all on public.comms_conversation_audit from public, anon, authenticated;
 
 grant select, insert, update, delete
   on public.comms_conversations to service_role;
 grant select, insert, update, delete
   on public.comms_conversation_memberships to service_role;
+grant select, insert on public.comms_conversation_audit to service_role;
