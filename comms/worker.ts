@@ -230,11 +230,20 @@ async function internalProvision(request: Request, env: CommsEnv): Promise<Respo
   if (requiredTypes.some(type => !memberships.some((m:any) => m.actor_type === type))) return fail(400,"REQUIRED_STAKEHOLDER_MISSING","The channel is missing one or more required stakeholder types.");
   const missionId = scope_type === "MISSION" ? scope_key : null;
   const ormIdentity = scope_type === "ORM" ? scope_key : null;
-  const inserted = await supabaseWrite(env,"comms_conversations","on_conflict=conversation_key","POST",{
-    conversation_key,scope_type,scope_key,channel_type,mission_id:missionId,orm_identity:ormIdentity,status:"ACTIVE"
-  },"resolution=merge-duplicates,return=representation");
-  const conversation = Array.isArray(inserted) ? inserted[0] : null;
-  if (!conversation?.id) return fail(500,"CONVERSATION_PROVISION_FAILED","Conversation record was not returned.");
+  let conversationRows=await supabaseRows<Conversation>(env,"comms_conversations",`select=id,conversation_key,scope_type,scope_key,channel_type,mission_id,orm_identity,status&conversation_key=eq.${encodeURIComponent(conversation_key)}&limit=1`);
+  let conversation=conversationRows[0];
+  if(conversation?.status==="CLOSED")return fail(409,"CONVERSATION_CLOSED","ICC has permanently discontinued this conversation. Provisioning cannot reopen it.");
+  if(!conversation){
+    // Ignore duplicate inserts so a concurrent provision request cannot
+    // overwrite a suspension or closure applied by ICC after the first read.
+    await supabaseWrite(env,"comms_conversations","on_conflict=conversation_key","POST",{
+      conversation_key,scope_type,scope_key,channel_type,mission_id:missionId,orm_identity:ormIdentity,status:"ACTIVE"
+    },"resolution=ignore-duplicates,return=minimal");
+    conversationRows=await supabaseRows<Conversation>(env,"comms_conversations",`select=id,conversation_key,scope_type,scope_key,channel_type,mission_id,orm_identity,status&conversation_key=eq.${encodeURIComponent(conversation_key)}&limit=1`);
+    conversation=conversationRows[0];
+  }
+  if(!conversation?.id)return fail(500,"CONVERSATION_PROVISION_FAILED","Conversation record was not returned.");
+  if(conversation.status==="CLOSED")return fail(409,"CONVERSATION_CLOSED","ICC has permanently discontinued this conversation. Provisioning cannot reopen it.");
   const rows = memberships.map((m:any)=>({conversation_id:conversation.id,user_id:m.user_id,actor_type:m.actor_type,actor_id:m.actor_id,role:m.role||"PARTICIPANT",can_voice:m.can_voice,can_video:m.can_video,can_screen_share:m.can_screen_share,status:"ACTIVE",revoked_at:null}));
   await supabaseWrite(env,"comms_conversation_memberships","on_conflict=conversation_id,user_id,actor_type,actor_id","POST",rows,"resolution=merge-duplicates,return=minimal");
   const existing=await supabaseRows<any>(env,"comms_conversation_memberships",`select=id,user_id,actor_type,actor_id,role&conversation_id=eq.${conversation.id}&status=eq.ACTIVE`);
@@ -250,7 +259,7 @@ async function internalProvision(request: Request, env: CommsEnv): Promise<Respo
     const ids=revoked.map((m:any)=>m.id).join(",");
     await supabaseWrite(env,"comms_conversation_memberships",`id=in.(${ids})`,"PATCH",{status:"REVOKED",revoked_at:new Date().toISOString()},"return=minimal");
   }
-  return json({success:true,conversation_id:conversation.id,conversation_key,active_memberships:rows.length,revoked_memberships:revoked.length});
+  return json({success:true,conversation_id:conversation.id,conversation_key,status:conversation.status,active_memberships:rows.length,revoked_memberships:revoked.length});
 }
 async function listConversations(env:CommsEnv,principal:Principal,filters:URLSearchParams){
   const rows=await supabaseRows<Membership & {conversation_id:string}>(env,"comms_conversation_memberships",`select=id,user_id,actor_type,actor_id,can_voice,can_video,can_screen_share,status,conversation_id&user_id=eq.${encodeURIComponent(principal.sub)}&status=eq.ACTIVE&limit=100`);
