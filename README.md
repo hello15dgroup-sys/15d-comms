@@ -31,7 +31,7 @@ There is deliberately **no OCC ↔ Client channel, no OCC ↔ Protocol channel, 
 Each chat has its own `ConversationRoomDO`, addressed only after the Worker resolves the conversation from Supabase. The Durable Object name is the canonical `conversation_key`:
 
 - Mission rooms: `mission:<Mission ID>:<channel>` — the Mission ID is shared across Client↔Protocol, Protocol↔ICC and Client↔ICC, while the channel suffix keeps each room isolated.
-- OCC room: `orm:<ORM number>:icc-occ` — the ORM number is the only relationship key for OCC↔ICC.
+- OCC room: `orm:<ORM number>:icc-occ` — the ORM number is the only relationship key for OCC↔ICC. The OCC Worker resolves the organisation's `orm_operator_id` UUID through `operators.id` and uses the canonical human-readable `operators.operator_id` value (for example, `15D-OP-00001`) as the scope. The UUID is never the chat identity.
 
 Messages and replay/ticket state live in that room's Durable Object SQLite storage. There is no global `default` chat object and no client-supplied Durable Object ID. The Worker resolves the database record and derives the DO ID server-side.
 
