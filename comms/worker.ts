@@ -5,7 +5,7 @@ export interface CommsEnv {
   SUPABASE_SERVICE_ROLE_KEY: string;
   COMMS_ISSUER_KEYS: string;
   COMMS_TICKET_SECRET: string;
-  COMMS_PROVISIONING_SECRET: string;
+  COMMS_PROVISIONING_KEYS: string;
   CLOUDFLARE_CALLS_APP_ID?: string;
   CLOUDFLARE_CALLS_APP_SECRET?: string;
   ALLOWED_ORIGINS?: string;
@@ -345,18 +345,27 @@ function conversationScopeMatches(request: Request, conversation: Conversation):
   return false;
 }
 async function internalProvision(request: Request, env: CommsEnv): Promise<Response> {
+  const issuer=request.headers.get("X-15D-Issuer")||"";
+  let provisioningKeys:Record<string,string>={};
+  try{provisioningKeys=JSON.parse(env.COMMS_PROVISIONING_KEYS||"{}");}catch{return fail(503,"PROVISIONING_KEYS_INVALID","Provisioning issuer keys are not configured correctly.");}
+  const provisioningSecret=provisioningKeys[issuer];
+  if(!["client","occ"].includes(issuer)||typeof provisioningSecret!=="string"||provisioningSecret.length<32)return fail(401,"PROVISIONING_ISSUER_INVALID","Provisioning issuer is not authorised.");
   const timestamp = request.headers.get("X-15D-Timestamp") || "";
   const signature = request.headers.get("X-15D-Signature") || "";
   const epoch = Number(timestamp);
   if (!Number.isFinite(epoch) || Math.abs(Date.now()/1000 - epoch) > 60) return fail(401,"PROVISIONING_TIMESTAMP_INVALID","Provisioning request expired.");
   const raw = await request.text();
-  const expected = await hmac(env.COMMS_PROVISIONING_SECRET, timestamp + "." + raw);
+  const expected = await hmac(provisioningSecret, timestamp + "." + raw);
   let actual: Uint8Array; try { actual = decodeB64url(signature); } catch { return fail(401,"PROVISIONING_SIGNATURE_INVALID","Invalid provisioning signature."); }
   if (actual.length !== expected.length) return fail(401,"PROVISIONING_SIGNATURE_INVALID","Invalid provisioning signature.");
   let diff=0; for(let i=0;i<expected.length;i++) diff |= expected[i]^actual[i];
   if(diff) return fail(401,"PROVISIONING_SIGNATURE_INVALID","Invalid provisioning signature.");
   const payload = JSON.parse(raw);
   const { conversation_key, scope_type, scope_key, channel_type, memberships } = payload;
+  const issuerMayProvision = issuer==="client"
+    ? scope_type==="MISSION" && ["MISSION_ICC_PROTOCOL","MISSION_CLIENT_ICC","MISSION_CLIENT_PROTOCOL"].includes(channel_type)
+    : issuer==="occ" ? scope_type==="ORM" && channel_type==="ORM_DIRECT" : false;
+  if(!issuerMayProvision)return fail(403,"PROVISIONING_SCOPE_FORBIDDEN","This application issuer cannot provision the requested communications channel.");
   if (!Array.isArray(memberships) || memberships.length < (scope_type === "ORM" ? 1 : 2) || memberships.length > 100) return fail(400,"MEMBERSHIP_SET_INVALID","A mission conversation requires two participants; an ORM room requires at least one authorised OCC participant.");
   if (scope_type === "ORM") {
     if (!validOrmIdentity(scope_key) || channel_type !== "ORM_DIRECT" || conversation_key !== `orm:${scope_key}:icc-occ`) return fail(400,"ORM_SCOPE_INVALID","ORM conversation key does not match its canonical ORM identity.");
