@@ -426,9 +426,11 @@ export class ConversationRoomDO implements DurableObject {
       return new Response(null,{status:101,webSocket:client});
     }
     if(url.pathname==="/history"){
+      const conversationId=url.searchParams.get("conversation_id")||request.headers.get("X-15D-Conversation-ID")||"";
+      if(!conversationId) return fail(400,"CONVERSATION_SCOPE_REQUIRED","A conversation ID is required for Durable Object history.");
       const limit=Math.max(1,Math.min(100,Number(url.searchParams.get("limit")||50)));
       const before=Number(url.searchParams.get("before")||Number.MAX_SAFE_INTEGER);
-      const rows=this.state.storage.sql.exec("SELECT seq,id,client_message_id,user_id,actor_type,actor_id,body,created_at FROM messages WHERE seq < ? ORDER BY seq DESC LIMIT ?",before,limit).toArray().reverse();
+      const rows=this.state.storage.sql.exec("SELECT seq,id,client_message_id,user_id,actor_type,actor_id,body,created_at FROM messages WHERE conversation_id=? AND seq < ? ORDER BY seq DESC LIMIT ?",conversationId,before,limit).toArray().reverse();
       return json({success:true,messages:rows});
     }
     if(url.pathname==="/event" && request.method==="POST"){
@@ -723,8 +725,13 @@ export default {
       if(!resolved)return fail(403,"CONVERSATION_ACCESS_DENIED","You are not an active participant.");
       if(conversation.status!=="ACTIVE"&&resolved.actor.actor_type!=="ICC")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
       const stub=env.CONVERSATION_ROOMS.get(env.CONVERSATION_ROOMS.idFromName(conversation.conversation_key));
+      // The public Worker has already checked the Mission ID / ORM header
+      // against the Postgres directory. Carry the exact conversation UUID
+      // into the Durable Object so its SQLite history query is independently
+      // constrained to this one conversation.
       const target=new URL("https://room/history");target.search=url.search;
-      return stub.fetch(new Request(target.toString()));
+      target.searchParams.set("conversation_id",conversation.id);
+      return stub.fetch(new Request(target.toString(),{headers:{"X-15D-Conversation-ID":conversation.id}}));
     }
     const eventsMatch=url.pathname.match(/^\/v1\/conversations\/([0-9a-f-]+)\/events$/i);
     if(eventsMatch&&request.method==="GET"){
