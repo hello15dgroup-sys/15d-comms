@@ -1,0 +1,27 @@
+name = "15d-comms"
+main = "comms/worker.ts"
+compatibility_date = "2026-12-17"
+compatibility_flags = ["nodejs_compat"]
+
+# Keep a workers.dev endpoint available for health checks and controlled rollout.
+# Consumer Workers should use service bindings with service = "15d-comms".
+workers_dev = true
+preview_urls = false
+
+[vars]
+SUPABASE_URL = "https://mhplukffgcxiorpfunyy.supabase.co"
+
+[[durable_objects.bindings]]
+name = "CONVERSATION_ROOMS"
+class_name = "ConversationRoomDO"
+
+[[durable_objects.bindings]]
+name = "CALL_ROOMS"
+class_name = "CallSessionDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConversationRoomDO", "CallSessionDO"]
+
+[observability]
+enabled = true
