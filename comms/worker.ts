@@ -355,7 +355,7 @@ async function internalProvision(request: Request, env: CommsEnv): Promise<Respo
   const epoch = Number(timestamp);
   if (!Number.isFinite(epoch) || Math.abs(Date.now()/1000 - epoch) > 60) return fail(401,"PROVISIONING_TIMESTAMP_INVALID","Provisioning request expired.");
   const raw = await request.text();
-  const expected = await hmac(provisioningSecret, timestamp + "." + raw);
+  const expected = await hmac(provisioningSecret, issuer + "." + timestamp + "." + raw);
   let actual: Uint8Array; try { actual = decodeB64url(signature); } catch { return fail(401,"PROVISIONING_SIGNATURE_INVALID","Invalid provisioning signature."); }
   if (actual.length !== expected.length) return fail(401,"PROVISIONING_SIGNATURE_INVALID","Invalid provisioning signature.");
   let diff=0; for(let i=0;i<expected.length;i++) diff |= expected[i]^actual[i];
