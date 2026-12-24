@@ -19,7 +19,7 @@ Conversation access is based on authenticated identity plus an active membership
 
 | Channel | Canonical key | Participants |
 |---|---|---|
-| OCC relationship | `orm:<ORM number>:icc-occ` | ICC + authorised OCC users linked to that exact ORM identity |
+| OCC relationship | `orm:<ORM number>:icc-occ` | Active OCC organisation users; ICC staff enter through audited oversight |
 | Client ↔ Protocol | `mission:<Mission ID>:client-protocol` | Client + assigned departure Protocol |
 | Protocol ↔ ICC | `mission:<Mission ID>:icc-protocol` | Assigned Protocol + authorised ICC staff |
 | Client ↔ ICC | `mission:<Mission ID>:client-icc` | Client + authorised ICC staff |
@@ -28,16 +28,19 @@ There is deliberately **no OCC ↔ Client channel, no OCC ↔ Protocol channel, 
 
 Mission IDs and ORM numbers are routing/query keys, not credentials. Every request still requires an authenticated identity and an active membership. The Worker rejects OCC membership in every mission channel and rejects Client/Protocol membership in the ORM channel.
 
-ICC has audited oversight of mission conversations. A verified ICC staff member with AAL2 may enter a Client↔Protocol room, suspend it, resume a suspended room, or permanently close it. These actions are written to the append-only `comms_conversation_audit` table. Suspension/closure immediately closes active chat WebSockets; closed conversations cannot be reopened. ICC oversight does not create an OCC connection to Client or Protocol.
+ICC has audited oversight of all four channel types. A verified ICC staff member with AAL2 may enter a mission or ORM room, suspend it, resume a suspended room, or permanently close it. These actions are written to the append-only `comms_conversation_audit` table with the Mission ID or ORM identity. Suspension/closure immediately closes active chat WebSockets and local media sessions; provisioning cannot reopen a closed conversation. ICC oversight does not create an OCC connection to Client or Protocol.
 
 ## Required Cloudflare configuration
 
 The Wrangler file contains only the public Supabase project URL. Configure the following as Worker secrets in Cloudflare; never commit their values:
 
 - `SUPABASE_SERVICE_ROLE_KEY`
-- `COMMS_ISSUER_KEYS` — JSON object mapping trusted issuer names to independent 32+ character signing keys.
+- `COMMS_ISSUER_KEYS` — JSON object containing independent 32+ character keys for the `client` and `occ` issuers. Protocol and ICC authenticate with their Supabase user sessions.
 - `COMMS_TICKET_SECRET` — independent 32+ character secret for short-lived WebSocket tickets.
-- `COMMS_PROVISIONING_SECRET` — independent 32+ character HMAC secret for trusted conversation provisioning.
+- `COMMS_PROVISIONING_SECRET` — independent 32+ character HMAC secret for trusted conversation provisioning. The same value must be provisioned as a Worker secret on Client Mission and Charter Operators.
+- `ALLOWED_ORIGINS` is only for direct browser origins if direct browser access is deliberately enabled. Production apps should call through their same-account service bindings; consumer proxies strip the browser Origin before the internal Worker request.
+- On Client Mission, set `COMMS_CLIENT_ISSUER_SECRET` to the exact `client` key configured in `COMMS_ISSUER_KEYS`.
+- On Charter Operators, set `COMMS_OCC_ISSUER_SECRET` to the exact `occ` key configured in `COMMS_ISSUER_KEYS`, and set the same `COMMS_PROVISIONING_SECRET`.
 - `CLOUDFLARE_CALLS_APP_ID`
 - `CLOUDFLARE_CALLS_APP_SECRET`
 
@@ -47,13 +50,13 @@ Deploy the standalone Worker through the Cloudflare dashboard's GitHub integrati
 
 ## Supabase setup
 
-Apply `comms/schema.sql` once to the shared Supabase project. It creates the conversation directory and membership tables, enables RLS, and revokes direct browser access. The Worker accesses these tables using the server-only service-role key.
+The base `comms/schema.sql` creates the conversation directory, membership tables and append-only audit table, enables RLS, and revokes direct browser access. The topology/oversight migration in `supabase/migrations/20261224080000_comms_channel_topology_and_icc_oversight.sql` has been applied to the shared Supabase project. The Worker accesses these tables using the server-only service-role key.
 
 ## Deploy
 
 The standalone Worker is configured in `wrangler.toml` with the exact script name `15d-comms`, both Durable Object bindings and the initial SQLite class migration.
 
-After the Cloudflare GitHub Actions secrets are configured, push to `main` or run the **Deploy 15D-Comms** workflow manually. The Worker is exposed on its workers.dev endpoint for health checks during rollout.
+Cloudflare's dashboard GitHub integration owns deployment. The GitHub Actions workflow validates the Worker bundle only; it does not deploy and requires no Cloudflare API token. The Worker remains available on its workers.dev endpoint for controlled health checks.
 
 Local commands:
 
