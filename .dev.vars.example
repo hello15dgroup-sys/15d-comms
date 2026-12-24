@@ -1,0 +1,9 @@
+# Copy to .dev.vars for local Wrangler development. Never commit real values.
+SUPABASE_URL="https://mhplukffgcxiorpfunyy.supabase.co"
+SUPABASE_SERVICE_ROLE_KEY=""
+COMMS_ISSUER_KEYS='{"client":"","occ":""}'
+COMMS_PROVISIONING_KEYS='{"client":"","occ":""}'
+COMMS_TICKET_SECRET=""
+CLOUDFLARE_CALLS_APP_ID=""
+CLOUDFLARE_CALLS_APP_SECRET=""
+ALLOWED_ORIGINS=""
