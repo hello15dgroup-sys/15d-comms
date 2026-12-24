@@ -1,0 +1,14 @@
+{
+  "name": "15d-comms",
+  "private": true,
+  "version": "1.0.0",
+  "description": "15D Wings identity-bound communications and call coordination Worker",
+  "scripts": {
+    "dev": "wrangler dev --config wrangler.toml",
+    "deploy": "wrangler deploy --config wrangler.toml",
+    "deploy:dry-run": "wrangler deploy --dry-run --config wrangler.toml"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
