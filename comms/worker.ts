@@ -151,7 +151,7 @@ async function iccCanReadScope(env:CommsEnv,principal:Principal,scopeType:string
     if(principal.actor_id==="STRATEGIC_AUTHORITY")return await iccAuthorityActive(env,principal.sub);
     if(scopeType==="MISSION"){
       const {regions,assignments}=await missionScopeRegions(env,scopeKey,principal.sub);
-      if(await iccHasAnyPermission(env,principal.sub,"mission.read.global",[]))return true;
+      if(await iccHasAnyPermission(env,principal.sub,"mission.read.global",regions))return true;
       if(regions.length&&await iccHasAnyPermission(env,principal.sub,"mission.read.region",regions))return true;
       if(assignments.length&&await iccHasAnyPermission(env,principal.sub,"mission.read.assigned",regions))return true;
       return false;
