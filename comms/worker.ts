@@ -283,7 +283,7 @@ async function listConversations(env:CommsEnv,principal:Principal,filters:URLSea
   const unique=[...new Map(rows.map(r=>[r.conversation_id,r])).values()];
   const conversations=await Promise.all(unique.map(async membership=>{
     const conversation=await getConversation(env,membership.conversation_id);
-    if(!conversation||conversation.status!=="ACTIVE")return null;
+    if(!conversation)return null;
     if(filters.has("scope_type")&&conversation.scope_type!==filters.get("scope_type"))return null;
     if(filters.has("mission_id")&&conversation.mission_id!==filters.get("mission_id"))return null;
     if(filters.has("orm_identity")&&conversation.orm_identity!==filters.get("orm_identity"))return null;
