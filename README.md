@@ -15,14 +15,20 @@ Independent Cloudflare Worker for identity-bound communications, persistent chat
 
 Conversation access is based on authenticated identity plus an active membership row. Mission IDs and ORM identities are locators, not access credentials. Provisioning must be performed by trusted server-side issuers after they verify stakeholder relationships.
 
-## Channels
+## Channels and identity boundaries
 
 | Channel | Canonical key | Participants |
 |---|---|---|
-| ORM relationship | `orm:<ORM identity>:icc-occ` | ICC + authorised OCC members |
-| Mission operations | `mission:<mission ID>:icc-protocol` | ICC + Protocol |
-| Client support | `mission:<mission ID>:client-icc` | Client + ICC |
-| Mission group | `mission:<mission ID>:client-icc-protocol` | Client + ICC + Protocol |
+| OCC relationship | `orm:<ORM number>:icc-occ` | ICC + authorised OCC users linked to that exact ORM identity |
+| Client ↔ Protocol | `mission:<Mission ID>:client-protocol` | Client + assigned departure Protocol |
+| Protocol ↔ ICC | `mission:<Mission ID>:icc-protocol` | Assigned Protocol + authorised ICC staff |
+| Client ↔ ICC | `mission:<Mission ID>:client-icc` | Client + authorised ICC staff |
+
+There is deliberately **no OCC ↔ Client channel, no OCC ↔ Protocol channel, and no three-party Client/ICC/Protocol group room**. OCC conversations are keyed only by the permanent ORM number. The three mission conversations are keyed by the same canonical Mission ID, but each has a separate conversation record, membership ACL and SQLite-backed Durable Object room.
+
+Mission IDs and ORM numbers are routing/query keys, not credentials. Every request still requires an authenticated identity and an active membership. The Worker rejects OCC membership in every mission channel and rejects Client/Protocol membership in the ORM channel.
+
+ICC has audited oversight of mission conversations. A verified ICC staff member with AAL2 may enter a Client↔Protocol room, suspend it, resume a suspended room, or permanently close it. These actions are written to the append-only `comms_conversation_audit` table. Suspension/closure immediately closes active chat WebSockets; closed conversations cannot be reopened. ICC oversight does not create an OCC connection to Client or Protocol.
 
 ## Required Cloudflare configuration
 
@@ -37,12 +43,7 @@ The Wrangler file contains only the public Supabase project URL. Configure the f
 
 Set `ALLOWED_ORIGINS` as a Worker variable containing the exact comma-separated browser origins permitted to call the API. Include only deployed 15D Wings application origins.
 
-For automated deployment, add these GitHub Actions repository secrets:
-
-- `CLOUDFLARE_API_TOKEN` — token with permission to deploy Workers in the target account.
-- `CLOUDFLARE_ACCOUNT_ID` — target Cloudflare account ID.
-
-The deploy workflow does not create or rotate application secrets. Configure the Worker secrets separately before enabling authenticated production traffic.
+Deploy the standalone Worker through the Cloudflare dashboard's GitHub integration. The repository workflow is validation-only; do not create a second GitHub Actions deployment path or add Cloudflare deployment tokens to the repository. Application secrets must be configured separately in the Cloudflare Worker settings before authenticated production traffic is enabled.
 
 ## Supabase setup
 
