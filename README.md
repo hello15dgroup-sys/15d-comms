@@ -37,7 +37,7 @@ Messages and replay/ticket state live in that room's Durable Object SQLite stora
 
 Mission IDs and ORM numbers are routing/query keys, not credentials. Mission API calls must carry `X-15D-Mission-ID` matching the `mission_id` database scope; mission WebSocket URLs carry the same `mission_id`. OCC API calls must carry `X-15D-ORM-Identity`; OCC WebSocket URLs carry the same `orm_identity`. The Worker checks these against the conversation record on list, history, ticket, socket and call routes. Every request still requires an authenticated identity and an active membership. The Worker rejects OCC membership in every mission channel and rejects Client/Protocol membership in the ORM channel.
 
-ICC has audited oversight of all four channel types. A verified ICC staff member with AAL2 may enter a mission or ORM room, suspend it, resume a suspended room, or permanently close it. These actions are written to the append-only `comms_conversation_audit` table with the Mission ID or ORM identity. Suspension/closure immediately closes active chat WebSockets and local media sessions; provisioning cannot reopen a closed conversation. ICC oversight does not create an OCC connection to Client or Protocol.
+ICC has audited oversight of all four channel types. A verified ICC staff member with AAL2 may enter only scopes allowed by their active role permissions and jurisdiction. Mission rooms require mission-read scope; ORM rooms require operator-read scope. Suspending, resuming or permanently closing a room additionally requires the relevant mission-disruption or entity-region management permission. The active Strategic Authority principal retains global oversight. These actions are written to the append-only `comms_conversation_audit` table with the Mission ID or ORM identity. Suspension/closure immediately closes active chat WebSockets and local media sessions; provisioning cannot reopen a closed conversation. ICC oversight does not create an OCC connection to Client or Protocol.
 
 ## Required Cloudflare configuration
 
@@ -46,10 +46,10 @@ The Wrangler file contains only the public Supabase project URL. Configure the f
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `COMMS_ISSUER_KEYS` — JSON object containing independent 32+ character keys for the `client` and `occ` issuers. Protocol and ICC authenticate with their Supabase user sessions.
 - `COMMS_TICKET_SECRET` — independent 32+ character secret for short-lived WebSocket tickets.
-- `COMMS_PROVISIONING_SECRET` — independent 32+ character HMAC secret for trusted conversation provisioning. The same value must be provisioned as a Worker secret on Client Mission and Charter Operators.
+- `COMMS_PROVISIONING_KEYS` — JSON object with separate independent 32+ character HMAC keys for `client` and `occ` provisioning issuers. The Client Mission and Charter Workers must never share a provisioning key. The Worker enforces issuer-specific channel ownership: `client` can provision only Mission channels; `occ` can provision only `ORM_DIRECT`.
 - `ALLOWED_ORIGINS` is only for direct browser origins if direct browser access is deliberately enabled. Production apps should call through their same-account service bindings; consumer proxies strip the browser Origin before the internal Worker request.
-- On Client Mission, set `COMMS_CLIENT_ISSUER_SECRET` to the exact `client` key configured in `COMMS_ISSUER_KEYS`.
-- On Charter Operators, set `COMMS_OCC_ISSUER_SECRET` to the exact `occ` key configured in `COMMS_ISSUER_KEYS`, and set the same `COMMS_PROVISIONING_SECRET`.
+- On Client Mission, set `COMMS_CLIENT_ISSUER_SECRET` to the exact `client` key configured in `COMMS_ISSUER_KEYS`, and set `COMMS_CLIENT_PROVISIONING_SECRET` to the `client` key configured in `COMMS_PROVISIONING_KEYS`.
+- On Charter Operators, set `COMMS_OCC_ISSUER_SECRET` to the exact `occ` key configured in `COMMS_ISSUER_KEYS`, and set `COMMS_OCC_PROVISIONING_SECRET` to the `occ` key configured in `COMMS_PROVISIONING_KEYS`.
 - `CLOUDFLARE_CALLS_APP_ID`
 - `CLOUDFLARE_CALLS_APP_SECRET`
 
