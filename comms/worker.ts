@@ -106,47 +106,141 @@ async function supabaseWrite(env: CommsEnv, table: string, query: string, method
   if (!response.ok) throw new Error(`Persistence write failed (${table}): ${response.status} ${(await response.text()).slice(0,300)}`);
   return response.status === 204 || prefer.includes("return=minimal") ? [] : await response.json();
 }
+async function iccAuthorityActive(env:CommsEnv,userId:string):Promise<boolean>{
+  const rows=await supabaseRows<any>(env,"icc_authority_principals",
+    `select=authority_code&auth_user_id=eq.${encodeURIComponent(userId)}&authority_code=eq.STRATEGIC_AUTHORITY&status=eq.ACTIVE&limit=1`);
+  return rows.length===1;
+}
+async function iccHasPermission(env:CommsEnv,userId:string,permission:string,regionId:string|null):Promise<boolean>{
+  const response=await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/icc_user_has_permission`,{
+    method:"POST",
+    headers:{apikey:env.SUPABASE_SERVICE_ROLE_KEY,Authorization:`Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,"Content-Type":"application/json"},
+    body:JSON.stringify({p_user_id:userId,p_permission_code:permission,p_region_id:regionId})
+  });
+  if(!response.ok)throw new Error(`ICC permission lookup failed (${response.status}).`);
+  return await response.json()===true;
+}
+async function iccHasAnyPermission(env:CommsEnv,userId:string,permission:string,regionIds:string[]):Promise<boolean>{
+  const scopes:Array<string|null>=[null,...[...new Set(regionIds.filter(Boolean))]];
+  const results=await Promise.all(scopes.map(regionId=>iccHasPermission(env,userId,permission,regionId)));
+  return results.some(Boolean);
+}
+async function missionScopeRegions(env:CommsEnv,missionId:string,userId:string){
+  const [missionRows,assignmentRows]=await Promise.all([
+    supabaseRows<any>(env,"icc_mission_region_scopes",`select=region_id&mission_id=eq.${encodeURIComponent(missionId)}&status=eq.ACTIVE&limit=100`),
+    supabaseRows<any>(env,"mission_staff_assignments",`select=region_id,assignment_type&mission_id=eq.${encodeURIComponent(missionId)}&staff_user_id=eq.${encodeURIComponent(userId)}&status=eq.ACTIVE&limit=100`)
+  ]);
+  const regions=[...new Set([...missionRows,...assignmentRows].map(row=>String(row.region_id||"")).filter(Boolean))];
+  return {regions,assignments:assignmentRows};
+}
+async function operatorScopeRegions(env:CommsEnv,ormIdentity:string):Promise<string[]>{
+  const operators=await supabaseRows<any>(env,"operators",`select=id,operator_id&operator_id=eq.${encodeURIComponent(ormIdentity)}&limit=1`);
+  if(!operators.length)return [];
+  const operator=operators[0];
+  const entityIds=[String(operator.id||""),String(operator.operator_id||"")].filter(Boolean);
+  const inValues=entityIds.map(value=>`"${value.replace(/"/g,"\\\\\"")}"`).join(",");
+  if(!inValues)return [];
+  const now=encodeURIComponent(new Date().toISOString());
+  const scopes=await supabaseRows<any>(env,"icc_entity_region_scopes",
+    `select=region_id&entity_type=eq.OPERATOR&entity_id=in.(${inValues})&status=eq.ACTIVE&effective_from=lte.${now}&or=(effective_until.is.null,effective_until.gt.${now})&limit=100`);
+  return [...new Set(scopes.map(row=>String(row.region_id||"")).filter(Boolean))];
+}
+async function iccCanReadScope(env:CommsEnv,principal:Principal,scopeType:string,scopeKey:string):Promise<boolean>{
+  if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return false;
+  try{
+    if(principal.actor_id==="STRATEGIC_AUTHORITY")return await iccAuthorityActive(env,principal.sub);
+    if(scopeType==="MISSION"){
+      const {regions,assignments}=await missionScopeRegions(env,scopeKey,principal.sub);
+      if(await iccHasAnyPermission(env,principal.sub,"mission.read.global",[]))return true;
+      if(regions.length&&await iccHasAnyPermission(env,principal.sub,"mission.read.region",regions))return true;
+      if(assignments.length&&await iccHasAnyPermission(env,principal.sub,"mission.read.assigned",regions))return true;
+      return false;
+    }
+    if(scopeType==="ORM"){
+      if(await iccHasAnyPermission(env,principal.sub,"operator.read",[]))return true;
+      const regions=await operatorScopeRegions(env,scopeKey);
+      return regions.length>0&&await iccHasAnyPermission(env,principal.sub,"operator.read",regions);
+    }
+    return false;
+  }catch(error){
+    console.error("[15D Comms] ICC read-scope authorization failed closed.",error instanceof Error?error.message:"unknown error");
+    return false;
+  }
+}
+async function iccCanReadAudit(env:CommsEnv,principal:Principal,scopeType:string,scopeKey:string):Promise<boolean>{
+  if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return false;
+  try{
+    if(principal.actor_id==="STRATEGIC_AUTHORITY")return await iccAuthorityActive(env,principal.sub);
+    if(scopeType==="MISSION"){
+      const {regions,assignments}=await missionScopeRegions(env,scopeKey,principal.sub);
+      return await iccHasAnyPermission(env,principal.sub,"audit.read",[...regions,...assignments.map(row=>String(row.region_id||""))]);
+    }
+    if(scopeType==="ORM"){
+      const regions=await operatorScopeRegions(env,scopeKey);
+      return await iccHasAnyPermission(env,principal.sub,"audit.read",regions);
+    }
+    return false;
+  }catch(error){
+    console.error("[15D Comms] ICC audit authorization failed closed.",error instanceof Error?error.message:"unknown error");
+    return false;
+  }
+}
+async function iccCanManageScope(env:CommsEnv,principal:Principal,scopeType:string,scopeKey:string):Promise<boolean>{
+  if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return false;
+  try{
+    if(principal.actor_id==="STRATEGIC_AUTHORITY")return await iccAuthorityActive(env,principal.sub);
+    if(scopeType==="MISSION"){
+      const {regions,assignments}=await missionScopeRegions(env,scopeKey,principal.sub);
+      return await iccHasAnyPermission(env,principal.sub,"mission.disruption.manage",[...regions,...assignments.map(row=>String(row.region_id||""))]);
+    }
+    if(scopeType==="ORM"){
+      const regions=await operatorScopeRegions(env,scopeKey);
+      return await iccHasAnyPermission(env,principal.sub,"entity.region.manage",regions);
+    }
+    return false;
+  }catch(error){
+    console.error("[15D Comms] ICC moderation authorization failed closed.",error instanceof Error?error.message:"unknown error");
+    return false;
+  }
+}
 async function authenticate(request: Request, env: CommsEnv): Promise<Principal | null> {
-  const header = request.headers.get("Authorization") || "";
-  if (!header.startsWith("Bearer ")) return null;
-  const token = header.slice(7).trim();
-  const signed = await verifyJwt(token, env);
-  if (signed) {
-    if (signed.actor_type === "ICC") {
-      const staffRows = await supabaseRows<any>(env, "icc_staff",
-        `select=id,account_status,employment_status&auth_user_id=eq.${encodeURIComponent(signed.sub)}&limit=1`
-      );
-      if (!staffRows.length || String(staffRows[0].id) !== signed.actor_id ||
-          staffRows[0].account_status !== "ACTIVE" || staffRows[0].employment_status !== "ACTIVE" ||
-          signed.aal !== "aal2") return null;
+  const header=request.headers.get("Authorization")||"";
+  if(!header.startsWith("Bearer "))return null;
+  const token=header.slice(7).trim();
+  const signed=await verifyJwt(token,env);
+  if(signed){
+    if(signed.actor_type==="ICC"){
+      if(signed.aal!=="aal2")return null;
+      const staffRows=await supabaseRows<any>(env,"icc_staff",
+        `select=id,account_status,employment_status&auth_user_id=eq.${encodeURIComponent(signed.sub)}&limit=1`);
+      if(staffRows.length&&String(staffRows[0].id)===signed.actor_id&&staffRows[0].account_status==="ACTIVE"&&staffRows[0].employment_status==="ACTIVE")return signed;
+      if(signed.actor_id==="STRATEGIC_AUTHORITY"&&await iccAuthorityActive(env,signed.sub))return signed;
+      return null;
     }
     return signed;
   }
-  try {
-    const response = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
-      headers: { apikey: env.SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${token}` }
+  try{
+    const response=await fetch(`${env.SUPABASE_URL}/auth/v1/user`,{
+      headers:{apikey:env.SUPABASE_SERVICE_ROLE_KEY,Authorization:`Bearer ${token}`}
     });
-    if (!response.ok) return null;
-    const user = await response.json() as any;
-    if (!user?.id) return null;
-
-    // ICC users are recognised from the authoritative staff table, not browser metadata.
-    // Every ICC chat, WebSocket ticket and call request requires a verified AAL2 session.
-    const staffRows = await supabaseRows<any>(env, "icc_staff",
-      `select=id,account_status,employment_status&auth_user_id=eq.${encodeURIComponent(String(user.id))}&limit=1`
-    );
-    if (staffRows.length) {
-      const claimsPart = token.split(".")[1];
-      if (!claimsPart) return null;
-      const claims = JSON.parse(new TextDecoder().decode(decodeB64url(claimsPart)));
-      if (claims.aal !== "aal2" || staffRows[0].account_status !== "ACTIVE" || staffRows[0].employment_status !== "ACTIVE") return null;
-      return {
-        iss: "supabase", sub: String(user.id), actor_type: "ICC", actor_id: String(staffRows[0].id),
-        aal: "aal2", exp: Math.floor(Date.now()/1000)+600, aud: "15d-comms"
-      };
+    if(!response.ok)return null;
+    const user=await response.json() as any;
+    if(!user?.id)return null;
+    const userId=String(user.id);
+    const claimsPart=token.split(".")[1];
+    if(!claimsPart)return null;
+    const claims=JSON.parse(new TextDecoder().decode(decodeB64url(claimsPart)));
+    const staffRows=await supabaseRows<any>(env,"icc_staff",
+      `select=id,account_status,employment_status&auth_user_id=eq.${encodeURIComponent(userId)}&limit=1`);
+    if(staffRows.length&&staffRows[0].account_status==="ACTIVE"&&staffRows[0].employment_status==="ACTIVE"){
+      if(claims.aal!=="aal2")return null;
+      return {iss:"supabase",sub:userId,actor_type:"ICC",actor_id:String(staffRows[0].id),aal:"aal2",exp:Math.floor(Date.now()/1000)+600,aud:"15d-comms"};
     }
-    return { iss: "supabase", sub: String(user.id), exp: Math.floor(Date.now()/1000)+600, aud: "15d-comms" };
-  } catch { return null; }
+    if(claims.aal==="aal2"&&await iccAuthorityActive(env,userId)){
+      return {iss:"supabase",sub:userId,actor_type:"ICC",actor_id:"STRATEGIC_AUTHORITY",aal:"aal2",exp:Math.floor(Date.now()/1000)+600,aud:"15d-comms"};
+    }
+    return {iss:"supabase",sub:userId,exp:Math.floor(Date.now()/1000)+600,aud:"15d-comms"};
+  }catch{return null;}
 }
 async function getConversation(env: CommsEnv, id: string): Promise<Conversation | null> {
   const rows = await supabaseRows<Conversation>(env, "comms_conversations", `select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity&id=eq.${encodeURIComponent(id)}&limit=1`);
@@ -220,6 +314,7 @@ async function resolveMembership(env: CommsEnv, conversation: Conversation, prin
         conversation.channel_type === "MISSION_CLIENT_PROTOCOL" &&
         membership.role !== "ICC_OVERSIGHT") return null;
   }
+  if(membership.actor_type==="ICC"&&!await iccCanReadScope(env,principal,conversation.scope_type,conversation.scope_key))return null;
   const actor: Actor = {
     iss: principal.iss, sub: principal.sub, actor_type: membership.actor_type as Actor["actor_type"],
     actor_id: membership.actor_id, org_id: principal.org_id,
