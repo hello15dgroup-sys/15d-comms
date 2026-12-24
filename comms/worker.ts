@@ -237,9 +237,15 @@ async function internalProvision(request: Request, env: CommsEnv): Promise<Respo
   if (!conversation?.id) return fail(500,"CONVERSATION_PROVISION_FAILED","Conversation record was not returned.");
   const rows = memberships.map((m:any)=>({conversation_id:conversation.id,user_id:m.user_id,actor_type:m.actor_type,actor_id:m.actor_id,role:m.role||"PARTICIPANT",can_voice:m.can_voice,can_video:m.can_video,can_screen_share:m.can_screen_share,status:"ACTIVE",revoked_at:null}));
   await supabaseWrite(env,"comms_conversation_memberships","on_conflict=conversation_id,user_id,actor_type,actor_id","POST",rows,"resolution=merge-duplicates,return=minimal");
-  const existing=await supabaseRows<any>(env,"comms_conversation_memberships",`select=id,user_id,actor_type,actor_id&conversation_id=eq.${conversation.id}&status=eq.ACTIVE`);
+  const existing=await supabaseRows<any>(env,"comms_conversation_memberships",`select=id,user_id,actor_type,actor_id,role&conversation_id=eq.${conversation.id}&status=eq.ACTIVE`);
   const desired=new Set(memberships.map((m:any)=>`${m.user_id}|${m.actor_type}|${m.actor_id}`));
-  const revoked=existing.filter((m:any)=>!desired.has(`${m.user_id}|${m.actor_type}|${m.actor_id}`));
+  const revoked=existing.filter((m:any)=>{
+    if(desired.has(`${m.user_id}|${m.actor_type}|${m.actor_id}`))return false;
+    // Trusted provisioning reconciles the stakeholder pair, but must never
+    // silently remove an ICC member who entered under the oversight workflow.
+    if(m.actor_type==="ICC"&&m.role==="ICC_OVERSIGHT")return false;
+    return true;
+  });
   if(revoked.length){
     const ids=revoked.map((m:any)=>m.id).join(",");
     await supabaseWrite(env,"comms_conversation_memberships",`id=in.(${ids})`,"PATCH",{status:"REVOKED",revoked_at:new Date().toISOString()},"return=minimal");
