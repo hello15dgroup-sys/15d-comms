@@ -138,7 +138,7 @@ async function operatorScopeRegions(env:CommsEnv,ormIdentity:string):Promise<str
   if(!operators.length)return [];
   const operator=operators[0];
   const entityIds=[String(operator.id||""),String(operator.operator_id||"")].filter(Boolean);
-  const inValues=entityIds.map(value=>`"${value.replace(/"/g,"\\\\\"")}"`).join(",");
+  const inValues=entityIds.filter(value=>/^[A-Za-z0-9_-]+$/.test(value)).map(value=>`"${value}"`).join(",");
   if(!inValues)return [];
   const now=encodeURIComponent(new Date().toISOString());
   const scopes=await supabaseRows<any>(env,"icc_entity_region_scopes",
@@ -704,6 +704,9 @@ export default {
       if(ormIdentity&&!validOrmIdentity(ormIdentity))return fail(400,"ORM_IDENTITY_INVALID","ORM identity is not canonical.");
       if(missionId&&request.headers.get("X-15D-Mission-ID")?.toUpperCase()!==missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","X-15D-Mission-ID must match the mission_id query.");
       if(ormIdentity&&request.headers.get("X-15D-ORM-Identity")?.toUpperCase()!==ormIdentity)return fail(400,"ORM_SCOPE_HEADER_REQUIRED","X-15D-ORM-Identity must match the orm_identity query.");
+      const scopeType=missionId?"MISSION":"ORM";
+      const scopeKey=missionId||ormIdentity;
+      if(!await iccCanReadAudit(env,principal,scopeType,scopeKey))return fail(403,"ICC_AUDIT_SCOPE_DENIED","Your ICC role is not authorised to read communications audit history for this scope.");
       const scopeFilter=missionId?`mission_id=eq.${encodeURIComponent(missionId)}`:`orm_identity=eq.${encodeURIComponent(ormIdentity)}`;
       const audit=await supabaseRows<any>(env,"comms_conversation_audit",
         `select=id,conversation_id,mission_id,orm_identity,action,actor_user_id,actor_staff_id,reason,metadata,created_at&${scopeFilter}&order=created_at.desc&limit=100`);
@@ -720,6 +723,9 @@ export default {
       if(ormIdentity&&!validOrmIdentity(ormIdentity))return fail(400,"ORM_IDENTITY_INVALID","ORM identity is not canonical.");
       if(missionId&&request.headers.get("X-15D-Mission-ID")?.toUpperCase()!==missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","X-15D-Mission-ID must match the mission_id query.");
       if(ormIdentity&&request.headers.get("X-15D-ORM-Identity")?.toUpperCase()!==ormIdentity)return fail(400,"ORM_SCOPE_HEADER_REQUIRED","X-15D-ORM-Identity must match the orm_identity query.");
+      const scopeType=missionId?"MISSION":"ORM";
+      const scopeKey=missionId||ormIdentity;
+      if(!await iccCanReadScope(env,principal,scopeType,scopeKey))return fail(403,"ICC_OVERSIGHT_SCOPE_DENIED","Your ICC role is not authorised to view conversations in this scope.");
       const scopeFilter=missionId?`scope_type=eq.MISSION&mission_id=eq.${encodeURIComponent(missionId)}`:`scope_type=eq.ORM&orm_identity=eq.${encodeURIComponent(ormIdentity)}`;
       const conversations=await supabaseRows<any>(env,"comms_conversations",
         `select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity,created_at,updated_at&${scopeFilter}&limit=20`);
@@ -734,6 +740,8 @@ export default {
       const conversation=await getScopedConversation(env,oversightMatch[1],request);
       if(!conversation||!["MISSION","ORM"].includes(conversation.scope_type))return fail(404,"CONVERSATION_NOT_FOUND","Conversation not found.");
       if(!conversationScopeMatches(request,conversation))return fail(400,"CONVERSATION_SCOPE_MISMATCH","Provide the matching Mission ID or ORM identity header.");
+      if(oversightMatch[2]==="enter"&&!await iccCanReadScope(env,principal,conversation.scope_type,conversation.scope_key))return fail(403,"ICC_OVERSIGHT_SCOPE_DENIED","Your ICC role is not authorised to enter this conversation.");
+      if(oversightMatch[2]==="status"&&!await iccCanManageScope(env,principal,conversation.scope_type,conversation.scope_key))return fail(403,"ICC_MODERATION_SCOPE_DENIED","Your ICC role is not authorised to suspend, resume or discontinue this conversation.");
       if(oversightMatch[2]==="enter"&&request.method==="POST"){
         const memberRows=await supabaseRows<any>(env,"comms_conversation_memberships",
           `select=id,status&conversation_id=eq.${conversation.id}&user_id=eq.${encodeURIComponent(principal.sub)}&actor_type=eq.ICC&actor_id=eq.${encodeURIComponent(principal.actor_id)}&limit=1`);
