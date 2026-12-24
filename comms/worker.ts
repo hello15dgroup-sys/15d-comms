@@ -531,6 +531,16 @@ export default {
     const url=new URL(request.url);
     if(url.pathname==="/health")return json({success:true,service:"15D communications",status:"ready"},200,headers);
     if(url.pathname==="/v1/internal/conversations/provision"&&request.method==="POST")return internalProvision(request,env);
+    if(url.pathname==="/v1/oversight/audit"&&request.method==="GET"){
+      const principal=await authenticate(request,env);
+      if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
+      if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return fail(403,"ICC_OVERSIGHT_REQUIRED","Active ICC staff with AAL2 is required.");
+      const missionId=url.searchParams.get("mission_id")||"";
+      if(!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","A canonical mission_id is required.");
+      const audit=await supabaseRows<any>(env,"comms_conversation_audit",
+        `select=id,conversation_id,mission_id,orm_identity,action,actor_user_id,actor_staff_id,reason,metadata,created_at&mission_id=eq.${encodeURIComponent(missionId)}&order=created_at.desc&limit=100`);
+      return json({success:true,audit},200,headers);
+    }
     if(url.pathname==="/v1/oversight/conversations"&&request.method==="GET"){
       const principal=await authenticate(request,env);
       if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
