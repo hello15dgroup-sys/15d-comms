@@ -214,13 +214,13 @@ async function internalProvision(request: Request, env: CommsEnv): Promise<Respo
   if(diff) return fail(401,"PROVISIONING_SIGNATURE_INVALID","Invalid provisioning signature.");
   const payload = JSON.parse(raw);
   const { conversation_key, scope_type, scope_key, channel_type, memberships } = payload;
-  if (!Array.isArray(memberships) || memberships.length < 2 || memberships.length > 100) return fail(400,"MEMBERSHIP_SET_INVALID","A conversation requires 2–100 explicit participants.");
+  if (!Array.isArray(memberships) || memberships.length < (scope_type === "ORM" ? 1 : 2) || memberships.length > 100) return fail(400,"MEMBERSHIP_SET_INVALID","A mission conversation requires two participants; an ORM room requires at least one authorised OCC participant.");
   if (scope_type === "ORM") {
     if (!validOrmIdentity(scope_key) || channel_type !== "ORM_DIRECT" || conversation_key !== `orm:${scope_key}:icc-occ`) return fail(400,"ORM_SCOPE_INVALID","ORM conversation key does not match its canonical ORM identity.");
   } else if (scope_type === "MISSION") {
     if (!validMissionId(scope_key) || !["MISSION_ICC_PROTOCOL","MISSION_CLIENT_ICC","MISSION_CLIENT_PROTOCOL"].includes(channel_type) || conversation_key !== `mission:${scope_key}:${channel_type.toLowerCase().replace("mission_","").replaceAll("_","-")}`) return fail(400,"MISSION_SCOPE_INVALID","Mission conversation key or channel type is invalid.");
   } else return fail(400,"SCOPE_TYPE_INVALID","Unsupported conversation scope.");
-  const requiredTypes = scope_type === "ORM" ? ["ICC","OCC"] :
+  const requiredTypes = scope_type === "ORM" ? ["OCC"] :
     channel_type === "MISSION_ICC_PROTOCOL" ? ["ICC","PROTOCOL"] :
     channel_type === "MISSION_CLIENT_ICC" ? ["ICC","CLIENT"] :
     channel_type === "MISSION_CLIENT_PROTOCOL" ? ["CLIENT","PROTOCOL"] : [];
@@ -536,9 +536,13 @@ export default {
       if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return fail(403,"ICC_OVERSIGHT_REQUIRED","Active ICC staff with AAL2 is required.");
       const missionId=url.searchParams.get("mission_id")||"";
-      if(!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","A canonical mission_id is required.");
+      const ormIdentity=url.searchParams.get("orm_identity")||"";
+      if(Boolean(missionId)===Boolean(ormIdentity))return fail(400,"OVERSIGHT_SCOPE_REQUIRED","Provide exactly one canonical mission_id or orm_identity.");
+      if(missionId&&!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","Mission ID is not canonical.");
+      if(ormIdentity&&!validOrmIdentity(ormIdentity))return fail(400,"ORM_IDENTITY_INVALID","ORM identity is not canonical.");
+      const scopeFilter=missionId?`mission_id=eq.${encodeURIComponent(missionId)}`:`orm_identity=eq.${encodeURIComponent(ormIdentity)}`;
       const audit=await supabaseRows<any>(env,"comms_conversation_audit",
-        `select=id,conversation_id,mission_id,orm_identity,action,actor_user_id,actor_staff_id,reason,metadata,created_at&mission_id=eq.${encodeURIComponent(missionId)}&order=created_at.desc&limit=100`);
+        `select=id,conversation_id,mission_id,orm_identity,action,actor_user_id,actor_staff_id,reason,metadata,created_at&${scopeFilter}&order=created_at.desc&limit=100`);
       return json({success:true,audit},200,headers);
     }
     if(url.pathname==="/v1/oversight/conversations"&&request.method==="GET"){
@@ -546,9 +550,13 @@ export default {
       if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return fail(403,"ICC_OVERSIGHT_REQUIRED","Active ICC staff with AAL2 is required.");
       const missionId=url.searchParams.get("mission_id")||"";
-      if(!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","A canonical mission_id is required.");
+      const ormIdentity=url.searchParams.get("orm_identity")||"";
+      if(Boolean(missionId)===Boolean(ormIdentity))return fail(400,"OVERSIGHT_SCOPE_REQUIRED","Provide exactly one canonical mission_id or orm_identity.");
+      if(missionId&&!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","Mission ID is not canonical.");
+      if(ormIdentity&&!validOrmIdentity(ormIdentity))return fail(400,"ORM_IDENTITY_INVALID","ORM identity is not canonical.");
+      const scopeFilter=missionId?`scope_type=eq.MISSION&mission_id=eq.${encodeURIComponent(missionId)}`:`scope_type=eq.ORM&orm_identity=eq.${encodeURIComponent(ormIdentity)}`;
       const conversations=await supabaseRows<any>(env,"comms_conversations",
-        `select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity,created_at,updated_at&scope_type=eq.MISSION&mission_id=eq.${encodeURIComponent(missionId)}&limit=20`);
+        `select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity,created_at,updated_at&${scopeFilter}&limit=20`);
       return json({success:true,conversations},200,headers);
     }
     const oversightMatch=url.pathname.match(/^\/v1\/oversight\/conversations\/([0-9a-f-]+)\/(enter|status)$/i);
@@ -558,7 +566,7 @@ export default {
       if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return fail(403,"ICC_OVERSIGHT_REQUIRED","Active ICC staff with AAL2 is required.");
       if(!isUuid(oversightMatch[1]))return fail(400,"CONVERSATION_ID_INVALID","Conversation ID must be a UUID.");
       const conversation=await getConversation(env,oversightMatch[1]);
-      if(!conversation||conversation.scope_type!=="MISSION")return fail(404,"CONVERSATION_NOT_FOUND","Mission conversation not found.");
+      if(!conversation||!["MISSION","ORM"].includes(conversation.scope_type))return fail(404,"CONVERSATION_NOT_FOUND","Conversation not found.");
       if(oversightMatch[2]==="enter"&&request.method==="POST"){
         const memberRows=await supabaseRows<any>(env,"comms_conversation_memberships",
           `select=id,status&conversation_id=eq.${conversation.id}&user_id=eq.${encodeURIComponent(principal.sub)}&actor_type=eq.ICC&actor_id=eq.${encodeURIComponent(principal.actor_id)}&limit=1`);
@@ -571,7 +579,7 @@ export default {
           await supabaseWrite(env,"comms_conversation_memberships",`id=eq.${memberRows[0].id}`,"PATCH",{status:"ACTIVE",revoked_at:null,role:"ICC_OVERSIGHT"},"return=minimal");
         }
         await supabaseWrite(env,"comms_conversation_audit","","POST",{
-          conversation_id:conversation.id,mission_id:conversation.mission_id,orm_identity:null,
+          conversation_id:conversation.id,mission_id:conversation.mission_id||null,orm_identity:conversation.orm_identity||null,
           action:"ICC_ENTERED",actor_user_id:principal.sub,actor_staff_id:principal.actor_id,
           reason:"ICC entered the mission conversation for oversight.",metadata:{channel_type:conversation.channel_type}
         },"return=minimal");
@@ -590,7 +598,7 @@ export default {
         if(!Array.isArray(updated)||!updated.length)return fail(409,"CONVERSATION_STATE_CONFLICT","Conversation state changed; reload and retry.");
         const auditAction=action==="SUSPEND"?"CHAT_SUSPENDED":action==="RESUME"?"CHAT_RESUMED":"CHAT_CLOSED";
         await supabaseWrite(env,"comms_conversation_audit","","POST",{
-          conversation_id:conversation.id,mission_id:conversation.mission_id,orm_identity:null,
+          conversation_id:conversation.id,mission_id:conversation.mission_id||null,orm_identity:conversation.orm_identity||null,
           action:auditAction,actor_user_id:principal.sub,actor_staff_id:principal.actor_id,
           reason,metadata:{channel_type:conversation.channel_type,previous_status:conversation.status,next_status:nextStatus}
         },"return=minimal");
