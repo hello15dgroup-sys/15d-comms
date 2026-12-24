@@ -17,7 +17,7 @@ type Actor = {
 };
 type Principal = { iss: string; sub: string; actor_type?: Actor["actor_type"]; actor_id?: string; org_id?: string; orm_identity?: string; aal?: string; exp: number; aud: "15d-comms" };
  type Membership = {
-  id: string; user_id: string; actor_type: string; actor_id: string;
+  id: string; user_id: string; actor_type: string; actor_id: string; role: string;
   can_voice: boolean; can_video: boolean; can_screen_share: boolean; status: string;
 };
 type Conversation = {
@@ -154,7 +154,7 @@ async function getConversation(env: CommsEnv, id: string): Promise<Conversation 
 }
 async function resolveMembership(env: CommsEnv, conversation: Conversation, principal: Principal): Promise<{membership:Membership;actor:Actor}|null> {
   const filters = [
-    "select=id,user_id,actor_type,actor_id,can_voice,can_video,can_screen_share,status",
+    "select=id,user_id,actor_type,actor_id,role,can_voice,can_video,can_screen_share,status",
     `conversation_id=eq.${encodeURIComponent(conversation.id)}`,
     `user_id=eq.${encodeURIComponent(principal.sub)}`,
     "status=eq.ACTIVE","limit=2"
@@ -165,16 +165,29 @@ async function resolveMembership(env: CommsEnv, conversation: Conversation, prin
   if (rows.length !== 1) return null;
   const membership = rows[0];
   if (conversation.scope_type === "ORM") {
-    // ICC access is granted by its explicit membership in this ORM room; an
-    // ICC staff assertion must not need to impersonate or carry an OCC ORM ID.
-    // OCC access must carry the matching verified ORM identity from its own issuer.
+    // ORM rooms are exclusively OCC↔ICC. OCC identity must match the
+    // canonical permanent ORM number, never an organisation UUID.
+    if (!["ICC", "OCC"].includes(membership.actor_type)) return null;
     if (membership.actor_type === "OCC" &&
       (principal.iss !== "occ" ||
        principal.actor_type !== "OCC" ||
        principal.orm_identity !== conversation.orm_identity)) return null;
     if (membership.actor_type === "ICC" &&
-      principal.actor_type !== undefined &&
       principal.actor_type !== "ICC") return null;
+  } else {
+    // Mission rooms are never available to OCC. The allowed stakeholder pair
+    // is fixed by channel; ICC may enter Client↔Protocol only as an audited
+    // ICC_OVERSIGHT member.
+    const allowed: Record<string, string[]> = {
+      MISSION_CLIENT_PROTOCOL: ["CLIENT", "PROTOCOL", "ICC"],
+      MISSION_ICC_PROTOCOL: ["ICC", "PROTOCOL"],
+      MISSION_CLIENT_ICC: ["CLIENT", "ICC"]
+    };
+    if (!(allowed[conversation.channel_type] || []).includes(membership.actor_type)) return null;
+    if (membership.actor_type === "OCC") return null;
+    if (membership.actor_type === "ICC" &&
+        conversation.channel_type === "MISSION_CLIENT_PROTOCOL" &&
+        membership.role !== "ICC_OVERSIGHT") return null;
   }
   const actor: Actor = {
     iss: principal.iss, sub: principal.sub, actor_type: membership.actor_type as Actor["actor_type"],
@@ -205,9 +218,12 @@ async function internalProvision(request: Request, env: CommsEnv): Promise<Respo
   if (scope_type === "ORM") {
     if (!validOrmIdentity(scope_key) || channel_type !== "ORM_DIRECT" || conversation_key !== `orm:${scope_key}:icc-occ`) return fail(400,"ORM_SCOPE_INVALID","ORM conversation key does not match its canonical ORM identity.");
   } else if (scope_type === "MISSION") {
-    if (!validMissionId(scope_key) || !["MISSION_ICC_PROTOCOL","MISSION_CLIENT_ICC","MISSION_CLIENT_ICC_PROTOCOL"].includes(channel_type) || conversation_key !== `mission:${scope_key}:${channel_type.toLowerCase().replace("mission_","").replaceAll("_","-")}`) return fail(400,"MISSION_SCOPE_INVALID","Mission conversation key or channel type is invalid.");
+    if (!validMissionId(scope_key) || !["MISSION_ICC_PROTOCOL","MISSION_CLIENT_ICC","MISSION_CLIENT_PROTOCOL"].includes(channel_type) || conversation_key !== `mission:${scope_key}:${channel_type.toLowerCase().replace("mission_","").replaceAll("_","-")}`) return fail(400,"MISSION_SCOPE_INVALID","Mission conversation key or channel type is invalid.");
   } else return fail(400,"SCOPE_TYPE_INVALID","Unsupported conversation scope.");
-  const requiredTypes = scope_type === "ORM" ? ["ICC","OCC"] : channel_type === "MISSION_ICC_PROTOCOL" ? ["ICC","PROTOCOL"] : channel_type === "MISSION_CLIENT_ICC" ? ["ICC","CLIENT"] : ["ICC","CLIENT","PROTOCOL"];
+  const requiredTypes = scope_type === "ORM" ? ["ICC","OCC"] :
+    channel_type === "MISSION_ICC_PROTOCOL" ? ["ICC","PROTOCOL"] :
+    channel_type === "MISSION_CLIENT_ICC" ? ["ICC","CLIENT"] :
+    channel_type === "MISSION_CLIENT_PROTOCOL" ? ["CLIENT","PROTOCOL"] : [];
   for (const m of memberships) {
     if (!m.user_id || !m.actor_id || !requiredTypes.includes(m.actor_type) || typeof m.can_voice !== "boolean" || typeof m.can_video !== "boolean" || typeof m.can_screen_share !== "boolean") return fail(400,"PARTICIPANT_INVALID","Every participant must have a verified user, actor identity, role and explicit call capabilities.");
   }
@@ -356,6 +372,16 @@ export class ConversationRoomDO implements DurableObject {
       for(const ws of this.state.getWebSockets()) { try { ws.send(payload); } catch {} }
       return json({success:true});
     }
+    if(url.pathname==="/moderate" && request.method==="POST"){
+      const moderation=await request.json() as any;
+      const status=String(moderation.status||"");
+      if(!["ACTIVE","SUSPENDED","CLOSED"].includes(status))return fail(400,"MODERATION_STATUS_INVALID","Invalid conversation status.");
+      const payload=JSON.stringify({type:"CONVERSATION_STATUS_CHANGED",status,action:moderation.action,reason:moderation.reason});
+      for(const ws of this.state.getWebSockets()){
+        try{ws.send(payload);if(status!=="ACTIVE")ws.close(4403,status==="CLOSED"?"Conversation closed":"Conversation suspended");}catch{}
+      }
+      return json({success:true,status});
+    }
     return fail(404,"ROOM_ROUTE_NOT_FOUND","Conversation room route not found.");
   }
   async webSocketMessage(ws: WebSocket, message: string|ArrayBuffer) {
@@ -370,6 +396,8 @@ export class ConversationRoomDO implements DurableObject {
       ws.send(JSON.stringify({type:"ERROR",code:"MESSAGE_INVALID"})); return;
     }
     if(attachment.actor.exp<=Math.floor(Date.now()/1000)) { ws.close(4401,"Session expired"); return; }
+    const conversation=await getConversation(this.env,attachment.conversation_id).catch(()=>null);
+    if(!conversation||conversation.status!=="ACTIVE"){ws.close(4403,"Conversation is not active");return;}
     const membership=await supabaseRows<Membership>(this.env,"comms_conversation_memberships",`select=id,status&conversation_id=eq.${encodeURIComponent(attachment.conversation_id)}&user_id=eq.${encodeURIComponent(attachment.actor.sub)}&actor_type=eq.${attachment.actor.actor_type}&actor_id=eq.${encodeURIComponent(attachment.actor.actor_id)}&status=eq.ACTIVE&limit=1`).catch(()=>[]);
     if(!membership.length){ws.close(4403,"Membership revoked");return;}
     const id=uuid(), createdAt=new Date().toISOString();
@@ -503,10 +531,70 @@ export default {
     const url=new URL(request.url);
     if(url.pathname==="/health")return json({success:true,service:"15D communications",status:"ready"},200,headers);
     if(url.pathname==="/v1/internal/conversations/provision"&&request.method==="POST")return internalProvision(request,env);
+    if(url.pathname==="/v1/oversight/conversations"&&request.method==="GET"){
+      const principal=await authenticate(request,env);
+      if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
+      if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return fail(403,"ICC_OVERSIGHT_REQUIRED","Active ICC staff with AAL2 is required.");
+      const missionId=url.searchParams.get("mission_id")||"";
+      if(!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","A canonical mission_id is required.");
+      const conversations=await supabaseRows<any>(env,"comms_conversations",
+        `select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity,created_at,updated_at&scope_type=eq.MISSION&mission_id=eq.${encodeURIComponent(missionId)}&limit=20`);
+      return json({success:true,conversations},200,headers);
+    }
+    const oversightMatch=url.pathname.match(/^\\/v1\\/oversight\\/conversations\\/([0-9a-f-]+)\\/(enter|status)$/i);
+    if(oversightMatch){
+      const principal=await authenticate(request,env);
+      if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
+      if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return fail(403,"ICC_OVERSIGHT_REQUIRED","Active ICC staff with AAL2 is required.");
+      if(!isUuid(oversightMatch[1]))return fail(400,"CONVERSATION_ID_INVALID","Conversation ID must be a UUID.");
+      const conversation=await getConversation(env,oversightMatch[1]);
+      if(!conversation||conversation.scope_type!=="MISSION")return fail(404,"CONVERSATION_NOT_FOUND","Mission conversation not found.");
+      if(oversightMatch[2]==="enter"&&request.method==="POST"){
+        if(conversation.status==="CLOSED")return fail(409,"CONVERSATION_CLOSED","A closed conversation cannot be entered.");
+        const memberRows=await supabaseRows<any>(env,"comms_conversation_memberships",
+          `select=id,status&conversation_id=eq.${conversation.id}&user_id=eq.${encodeURIComponent(principal.sub)}&actor_type=eq.ICC&actor_id=eq.${encodeURIComponent(principal.actor_id)}&limit=1`);
+        if(!memberRows.length){
+          await supabaseWrite(env,"comms_conversation_memberships","on_conflict=conversation_id,user_id,actor_type,actor_id","POST",[{
+            conversation_id:conversation.id,user_id:principal.sub,actor_type:"ICC",actor_id:principal.actor_id,
+            role:"ICC_OVERSIGHT",can_voice:false,can_video:false,can_screen_share:false,status:"ACTIVE",revoked_at:null
+          }],"resolution=merge-duplicates,return=minimal");
+        } else if(memberRows[0].status!=="ACTIVE"){
+          await supabaseWrite(env,"comms_conversation_memberships",`id=eq.${memberRows[0].id}`,"PATCH",{status:"ACTIVE",revoked_at:null,role:"ICC_OVERSIGHT"},"return=minimal");
+        }
+        await supabaseWrite(env,"comms_conversation_audit","","POST",{
+          conversation_id:conversation.id,mission_id:conversation.mission_id,orm_identity:null,
+          action:"ICC_ENTERED",actor_user_id:principal.sub,actor_staff_id:principal.actor_id,
+          reason:"ICC entered the mission conversation for oversight.",metadata:{channel_type:conversation.channel_type}
+        },"return=minimal");
+        return json({success:true,conversation_id:conversation.id,role:"ICC_OVERSIGHT"},200,headers);
+      }
+      if(oversightMatch[2]==="status"&&request.method==="POST"){
+        const body=await request.json() as any;
+        const action=String(body.action||"").toUpperCase();
+        const reason=String(body.reason||"").trim();
+        if(!["SUSPEND","RESUME","CLOSE"].includes(action)||reason.length<8||reason.length>500)return fail(400,"OVERSIGHT_ACTION_INVALID","Provide SUSPEND, RESUME or CLOSE and an 8–500 character reason.");
+        const nextStatus=action==="SUSPEND"?"SUSPENDED":action==="RESUME"?"ACTIVE":"CLOSED";
+        if(conversation.status==="CLOSED")return fail(409,"CONVERSATION_CLOSED","Closed conversations are permanent and cannot be reopened.");
+        if(action==="SUSPEND"&&conversation.status!=="ACTIVE")return fail(409,"CONVERSATION_STATE_CONFLICT","Only an active conversation can be suspended.");
+        if(action==="RESUME"&&conversation.status!=="SUSPENDED")return fail(409,"CONVERSATION_STATE_CONFLICT","Only a suspended conversation can be resumed.");
+        const updated=await supabaseWrite(env,"comms_conversations",`id=eq.${conversation.id}&status=eq.${conversation.status}`,"PATCH",{status:nextStatus,updated_at:new Date().toISOString()},"return=representation");
+        if(!Array.isArray(updated)||!updated.length)return fail(409,"CONVERSATION_STATE_CONFLICT","Conversation state changed; reload and retry.");
+        const auditAction=action==="SUSPEND"?"CHAT_SUSPENDED":action==="RESUME"?"CHAT_RESUMED":"CHAT_CLOSED";
+        await supabaseWrite(env,"comms_conversation_audit","","POST",{
+          conversation_id:conversation.id,mission_id:conversation.mission_id,orm_identity:null,
+          action:auditAction,actor_user_id:principal.sub,actor_staff_id:principal.actor_id,
+          reason,metadata:{channel_type:conversation.channel_type,previous_status:conversation.status,next_status:nextStatus}
+        },"return=minimal");
+        const room=env.CONVERSATION_ROOMS.get(env.CONVERSATION_ROOMS.idFromName(conversation.conversation_key));
+        await room.fetch("https://room/moderate",{method:"POST",body:JSON.stringify({status:nextStatus,action:auditAction,reason})});
+        return json({success:true,conversation_id:conversation.id,status:nextStatus},200,headers);
+      }
+      return fail(405,"OVERSIGHT_METHOD_NOT_ALLOWED","Unsupported oversight action.");
+    }
     if(url.pathname==="/v1/conversations"&&request.method==="GET"){
       const principal=await authenticate(request,env);if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       const missionId=url.searchParams.get("mission_id");if(missionId&&!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","Mission ID is not canonical.");
-      const channels=["ORM_DIRECT","MISSION_ICC_PROTOCOL","MISSION_CLIENT_ICC","MISSION_CLIENT_ICC_PROTOCOL"];
+      const channels=["ORM_DIRECT","MISSION_ICC_PROTOCOL","MISSION_CLIENT_ICC","MISSION_CLIENT_PROTOCOL"];
       const channel=url.searchParams.get("channel_type");if(channel&&!channels.includes(channel))return fail(400,"CHANNEL_TYPE_INVALID","Conversation channel type is invalid.");
       const conversations=await listConversations(env,principal,url.searchParams);
       return json({success:true,conversations},200,headers);
@@ -532,7 +620,9 @@ export default {
     if(historyMatch&&request.method==="GET"){
       const principal=await authenticate(request,env);if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       const conversation=await getConversation(env,historyMatch[1]);if(!conversation||conversation.status!=="ACTIVE")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
-      if(!await resolveMembership(env,conversation,principal))return fail(403,"CONVERSATION_ACCESS_DENIED","You are not an active participant.");
+      const resolved=await resolveMembership(env,conversation,principal);
+      if(!resolved)return fail(403,"CONVERSATION_ACCESS_DENIED","You are not an active participant.");
+      if(conversation.status!=="ACTIVE"&&resolved.actor.actor_type!=="ICC")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
       const stub=env.CONVERSATION_ROOMS.get(env.CONVERSATION_ROOMS.idFromName(conversation.conversation_key));
       const target=new URL("https://room/history");target.search=url.search;
       return stub.fetch(new Request(target.toString()));
