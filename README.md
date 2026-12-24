@@ -26,6 +26,15 @@ Conversation access is based on authenticated identity plus an active membership
 
 There is deliberately **no OCC ↔ Client channel, no OCC ↔ Protocol channel, and no three-party Client/ICC/Protocol group room**. OCC conversations are keyed only by the permanent ORM number. The three mission conversations are keyed by the same canonical Mission ID, but each has a separate conversation record, membership ACL and SQLite-backed Durable Object room.
 
+## Durable Object isolation
+
+Each chat has its own `ConversationRoomDO`, addressed only after the Worker resolves the conversation from Supabase. The Durable Object name is the canonical `conversation_key`:
+
+- Mission rooms: `mission:<Mission ID>:<channel>` — the Mission ID is shared across Client↔Protocol, Protocol↔ICC and Client↔ICC, while the channel suffix keeps each room isolated.
+- OCC room: `orm:<ORM number>:icc-occ` — the ORM number is the only relationship key for OCC↔ICC.
+
+Messages and replay/ticket state live in that room's Durable Object SQLite storage. There is no global `default` chat object and no client-supplied Durable Object ID. The Worker resolves the database record and derives the DO ID server-side.
+
 Mission IDs and ORM numbers are routing/query keys, not credentials. Mission API calls must carry `X-15D-Mission-ID` matching the `mission_id` database scope; mission WebSocket URLs carry the same `mission_id`. OCC API calls must carry `X-15D-ORM-Identity`; OCC WebSocket URLs carry the same `orm_identity`. The Worker checks these against the conversation record on list, history, ticket, socket and call routes. Every request still requires an authenticated identity and an active membership. The Worker rejects OCC membership in every mission channel and rejects Client/Protocol membership in the ORM channel.
 
 ICC has audited oversight of all four channel types. A verified ICC staff member with AAL2 may enter a mission or ORM room, suspend it, resume a suspended room, or permanently close it. These actions are written to the append-only `comms_conversation_audit` table with the Mission ID or ORM identity. Suspension/closure immediately closes active chat WebSockets and local media sessions; provisioning cannot reopen a closed conversation. ICC oversight does not create an OCC connection to Client or Protocol.
