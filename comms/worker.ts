@@ -427,7 +427,7 @@ export class ConversationRoomDO implements DurableObject {
     }
     if(url.pathname==="/history"){
       const conversationId=url.searchParams.get("conversation_id")||request.headers.get("X-15D-Conversation-ID")||"";
-      if(!conversationId) return fail(400,"CONVERSATION_SCOPE_REQUIRED","A conversation ID is required for Durable Object history.");
+      if(!isUuid(conversationId)) return fail(400,"CONVERSATION_SCOPE_REQUIRED","A valid conversation UUID is required for Durable Object history.");
       const limit=Math.max(1,Math.min(100,Number(url.searchParams.get("limit")||50)));
       const before=Number(url.searchParams.get("before")||Number.MAX_SAFE_INTEGER);
       const rows=this.state.storage.sql.exec("SELECT seq,id,client_message_id,user_id,actor_type,actor_id,body,created_at FROM messages WHERE conversation_id=? AND seq < ? ORDER BY seq DESC LIMIT ?",conversationId,before,limit).toArray().reverse();
