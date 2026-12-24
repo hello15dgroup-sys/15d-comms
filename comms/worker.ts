@@ -286,6 +286,7 @@ async function listConversations(env:CommsEnv,principal:Principal,filters:URLSea
     if(!conversation||conversation.status!=="ACTIVE")return null;
     if(filters.has("scope_type")&&conversation.scope_type!==filters.get("scope_type"))return null;
     if(filters.has("mission_id")&&conversation.mission_id!==filters.get("mission_id"))return null;
+    if(filters.has("orm_identity")&&conversation.orm_identity!==filters.get("orm_identity"))return null;
     if(filters.has("channel_type")&&conversation.channel_type!==filters.get("channel_type"))return null;
     const resolved=await resolveMembership(env,conversation,principal);
     if(!resolved)return null;
@@ -652,7 +653,11 @@ export default {
       const requestedScope=url.searchParams.get("scope_type")||"";
       if(missionId&&request.headers.get("X-15D-Mission-ID")?.toUpperCase()!==missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","X-15D-Mission-ID must match the mission_id query.");
       if(requestedScope==="MISSION"&&!missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","Mission-scoped conversation listing requires mission_id and X-15D-Mission-ID.");
-      if(requestedScope==="ORM"&&!request.headers.get("X-15D-ORM-Identity"))return fail(400,"ORM_SCOPE_HEADER_REQUIRED","ORM-scoped conversation listing requires X-15D-ORM-Identity.");
+      if(requestedScope==="ORM"){
+        const ormHeader=request.headers.get("X-15D-ORM-Identity")||"";
+        if(!validOrmIdentity(ormHeader))return fail(400,"ORM_SCOPE_HEADER_REQUIRED","ORM-scoped conversation listing requires a canonical X-15D-ORM-Identity.");
+        url.searchParams.set("orm_identity",ormHeader);
+      }
       if(requestedScope&& !["MISSION","ORM"].includes(requestedScope))return fail(400,"SCOPE_TYPE_INVALID","Unsupported conversation scope.");
       const channels=["ORM_DIRECT","MISSION_ICC_PROTOCOL","MISSION_CLIENT_ICC","MISSION_CLIENT_PROTOCOL"];
       const channel=url.searchParams.get("channel_type");if(channel&&!channels.includes(channel))return fail(400,"CHANNEL_TYPE_INVALID","Conversation channel type is invalid.");
