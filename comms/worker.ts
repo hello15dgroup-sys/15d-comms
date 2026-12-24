@@ -568,6 +568,12 @@ export class ConversationRoomDO implements DurableObject {
     if(!conversation||conversation.status!=="ACTIVE"){ws.close(4403,"Conversation is not active");return;}
     const membership=await supabaseRows<Membership>(this.env,"comms_conversation_memberships",`select=id,status&conversation_id=eq.${encodeURIComponent(attachment.conversation_id)}&user_id=eq.${encodeURIComponent(attachment.actor.sub)}&actor_type=eq.${attachment.actor.actor_type}&actor_id=eq.${encodeURIComponent(attachment.actor.actor_id)}&status=eq.ACTIVE&limit=1`).catch(()=>[]);
     if(!membership.length){ws.close(4403,"Membership revoked");return;}
+    // ICC permissions can be revoked while a socket is open. Re-check the
+    // authoritative role and jurisdiction on each ICC message, not just at
+    // ticket issuance and socket handshake.
+    if(attachment.actor.actor_type==="ICC"&&!await iccCanReadScope(this.env,attachment.actor,conversation.scope_type,conversation.scope_key)){
+      ws.close(4403,"ICC scope permission revoked");return;
+    }
     if(data.type==="typing") {
       this.broadcast({type:"TYPING",actor_id:attachment.actor.actor_id,actor_type:attachment.actor.actor_type,active:Boolean(data.active)},ws); return;
     }
