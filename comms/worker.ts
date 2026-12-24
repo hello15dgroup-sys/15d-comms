@@ -201,6 +201,23 @@ async function resolveMembership(env: CommsEnv, conversation: Conversation, prin
 function validMissionId(id: string) { return id === id.toUpperCase() && /^15D-(?:(?:SUB72|XPR|MTLEG)-)?[A-Z0-9]{3,24}$/.test(id); }
 function validOrmIdentity(id: string) { return id === id.toUpperCase() && /^[A-Z0-9_-]{3,80}$/.test(id); }
 function isUuid(id: string) { return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id); }
+
+function conversationScopeMatches(request: Request, conversation: Conversation): boolean {
+  const url = new URL(request.url);
+  const missionHeader = request.headers.get("X-15D-Mission-ID") || "";
+  const ormHeader = request.headers.get("X-15D-ORM-Identity") || "";
+  const missionQuery = url.searchParams.get("mission_id") || "";
+  const ormQuery = url.searchParams.get("orm_identity") || "";
+  if (conversation.scope_type === "MISSION") {
+    const supplied = [missionHeader, missionQuery].filter(Boolean);
+    return supplied.length > 0 && supplied.every(value => value.toUpperCase() === conversation.mission_id) && !ormHeader && !ormQuery;
+  }
+  if (conversation.scope_type === "ORM") {
+    const supplied = [ormHeader, ormQuery].filter(Boolean);
+    return supplied.length > 0 && supplied.every(value => value.toUpperCase() === conversation.orm_identity) && !missionHeader && !missionQuery;
+  }
+  return false;
+}
 async function internalProvision(request: Request, env: CommsEnv): Promise<Response> {
   const timestamp = request.headers.get("X-15D-Timestamp") || "";
   const signature = request.headers.get("X-15D-Signature") || "";
@@ -296,6 +313,7 @@ async function routeCall(request: Request, env: CommsEnv, principal: Principal, 
   if(["ENDED","EXPIRED"].includes(state.status))return fail(409,"CALL_ENDED","This call has ended or expired.");
   const conversation=await getConversation(env,state.conversation_id);
   if(!conversation||conversation.status!=="ACTIVE")return fail(404,"CONVERSATION_NOT_FOUND","Conversation is unavailable.");
+  if(!conversationScopeMatches(request,conversation))return fail(400,"CONVERSATION_SCOPE_MISMATCH","The Mission ID or ORM identity header does not match this conversation.");
   const resolved=await resolveMembership(env,conversation,principal);
   if(!resolved)return fail(403,"CONVERSATION_ACCESS_DENIED","You are not an active participant in this conversation.");
   const {membership,actor}=resolved;
@@ -555,6 +573,8 @@ export default {
       if(Boolean(missionId)===Boolean(ormIdentity))return fail(400,"OVERSIGHT_SCOPE_REQUIRED","Provide exactly one canonical mission_id or orm_identity.");
       if(missionId&&!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","Mission ID is not canonical.");
       if(ormIdentity&&!validOrmIdentity(ormIdentity))return fail(400,"ORM_IDENTITY_INVALID","ORM identity is not canonical.");
+      if(missionId&&request.headers.get("X-15D-Mission-ID")?.toUpperCase()!==missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","X-15D-Mission-ID must match the mission_id query.");
+      if(ormIdentity&&request.headers.get("X-15D-ORM-Identity")?.toUpperCase()!==ormIdentity)return fail(400,"ORM_SCOPE_HEADER_REQUIRED","X-15D-ORM-Identity must match the orm_identity query.");
       const scopeFilter=missionId?`mission_id=eq.${encodeURIComponent(missionId)}`:`orm_identity=eq.${encodeURIComponent(ormIdentity)}`;
       const audit=await supabaseRows<any>(env,"comms_conversation_audit",
         `select=id,conversation_id,mission_id,orm_identity,action,actor_user_id,actor_staff_id,reason,metadata,created_at&${scopeFilter}&order=created_at.desc&limit=100`);
@@ -569,6 +589,8 @@ export default {
       if(Boolean(missionId)===Boolean(ormIdentity))return fail(400,"OVERSIGHT_SCOPE_REQUIRED","Provide exactly one canonical mission_id or orm_identity.");
       if(missionId&&!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","Mission ID is not canonical.");
       if(ormIdentity&&!validOrmIdentity(ormIdentity))return fail(400,"ORM_IDENTITY_INVALID","ORM identity is not canonical.");
+      if(missionId&&request.headers.get("X-15D-Mission-ID")?.toUpperCase()!==missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","X-15D-Mission-ID must match the mission_id query.");
+      if(ormIdentity&&request.headers.get("X-15D-ORM-Identity")?.toUpperCase()!==ormIdentity)return fail(400,"ORM_SCOPE_HEADER_REQUIRED","X-15D-ORM-Identity must match the orm_identity query.");
       const scopeFilter=missionId?`scope_type=eq.MISSION&mission_id=eq.${encodeURIComponent(missionId)}`:`scope_type=eq.ORM&orm_identity=eq.${encodeURIComponent(ormIdentity)}`;
       const conversations=await supabaseRows<any>(env,"comms_conversations",
         `select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity,created_at,updated_at&${scopeFilter}&limit=20`);
@@ -582,6 +604,7 @@ export default {
       if(!isUuid(oversightMatch[1]))return fail(400,"CONVERSATION_ID_INVALID","Conversation ID must be a UUID.");
       const conversation=await getConversation(env,oversightMatch[1]);
       if(!conversation||!["MISSION","ORM"].includes(conversation.scope_type))return fail(404,"CONVERSATION_NOT_FOUND","Conversation not found.");
+      if(!conversationScopeMatches(request,conversation))return fail(400,"CONVERSATION_SCOPE_MISMATCH","Provide the matching Mission ID or ORM identity header.");
       if(oversightMatch[2]==="enter"&&request.method==="POST"){
         const memberRows=await supabaseRows<any>(env,"comms_conversation_memberships",
           `select=id,status&conversation_id=eq.${conversation.id}&user_id=eq.${encodeURIComponent(principal.sub)}&actor_type=eq.ICC&actor_id=eq.${encodeURIComponent(principal.actor_id)}&limit=1`);
@@ -626,6 +649,11 @@ export default {
     if(url.pathname==="/v1/conversations"&&request.method==="GET"){
       const principal=await authenticate(request,env);if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       const missionId=url.searchParams.get("mission_id");if(missionId&&!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","Mission ID is not canonical.");
+      const requestedScope=url.searchParams.get("scope_type")||"";
+      if(missionId&&request.headers.get("X-15D-Mission-ID")?.toUpperCase()!==missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","X-15D-Mission-ID must match the mission_id query.");
+      if(requestedScope==="MISSION"&&!missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","Mission-scoped conversation listing requires mission_id and X-15D-Mission-ID.");
+      if(requestedScope==="ORM"&&!request.headers.get("X-15D-ORM-Identity"))return fail(400,"ORM_SCOPE_HEADER_REQUIRED","ORM-scoped conversation listing requires X-15D-ORM-Identity.");
+      if(requestedScope&& !["MISSION","ORM"].includes(requestedScope))return fail(400,"SCOPE_TYPE_INVALID","Unsupported conversation scope.");
       const channels=["ORM_DIRECT","MISSION_ICC_PROTOCOL","MISSION_CLIENT_ICC","MISSION_CLIENT_PROTOCOL"];
       const channel=url.searchParams.get("channel_type");if(channel&&!channels.includes(channel))return fail(400,"CHANNEL_TYPE_INVALID","Conversation channel type is invalid.");
       const conversations=await listConversations(env,principal,url.searchParams);
@@ -635,6 +663,7 @@ export default {
       const principal=await authenticate(request,env);if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       const p=await request.json() as any;if(!isUuid(p.conversation_id))return fail(400,"CONVERSATION_ID_INVALID","Conversation ID must be a UUID.");
       const conversation=await getConversation(env,p.conversation_id);if(!conversation||conversation.status!=="ACTIVE")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
+      if(!conversationScopeMatches(request,conversation))return fail(400,"CONVERSATION_SCOPE_MISMATCH","Provide the matching Mission ID or ORM identity header.");
       const resolved=await resolveMembership(env,conversation,principal);if(!resolved)return fail(403,"CONVERSATION_ACCESS_DENIED","You are not an active participant.");
       const ticket=await issueTicket(resolved.actor,conversation.id,resolved.membership.id,env.COMMS_TICKET_SECRET);
       return json({success:true,ticket,expires_in:30},200,headers);
@@ -642,6 +671,7 @@ export default {
     const socketMatch=url.pathname.match(/^\/v1\/conversations\/([0-9a-f-]+)\/socket$/i);
     if(socketMatch&&request.method==="GET"&&request.headers.get("Upgrade")==="websocket"){
       const conversation=await getConversation(env,socketMatch[1]);if(!conversation||conversation.status!=="ACTIVE")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
+      if(!conversationScopeMatches(request,conversation))return fail(400,"CONVERSATION_SCOPE_MISMATCH","Provide mission_id or orm_identity matching the conversation in the WebSocket URL.");
       const ticket=await verifyTicket(url.searchParams.get("ticket")||"",env.COMMS_TICKET_SECRET);if(!ticket||ticket.conversation_id!==conversation.id)return fail(401,"SOCKET_TICKET_INVALID","Socket ticket is invalid or expired.");
       const resolved=await resolveMembership(env,conversation,ticket as Principal);if(!resolved||resolved.membership.id!==ticket.membership_id)return fail(403,"CONVERSATION_ACCESS_DENIED","Conversation membership is not active.");
       const stub=env.CONVERSATION_ROOMS.get(env.CONVERSATION_ROOMS.idFromName(conversation.conversation_key));
@@ -652,6 +682,7 @@ export default {
     if(historyMatch&&request.method==="GET"){
       const principal=await authenticate(request,env);if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       const conversation=await getConversation(env,historyMatch[1]);if(!conversation)return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
+      if(!conversationScopeMatches(request,conversation))return fail(400,"CONVERSATION_SCOPE_MISMATCH","Provide the matching Mission ID or ORM identity header.");
       const resolved=await resolveMembership(env,conversation,principal);
       if(!resolved)return fail(403,"CONVERSATION_ACCESS_DENIED","You are not an active participant.");
       if(conversation.status!=="ACTIVE"&&resolved.actor.actor_type!=="ICC")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
@@ -663,6 +694,7 @@ export default {
     if(eventsMatch&&request.method==="GET"){
       const principal=await authenticate(request,env);if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       const conversation=await getConversation(env,eventsMatch[1]);if(!conversation||conversation.status!=="ACTIVE")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
+      if(!conversationScopeMatches(request,conversation))return fail(400,"CONVERSATION_SCOPE_MISMATCH","Provide the matching Mission ID or ORM identity header.");
       if(!await resolveMembership(env,conversation,principal))return fail(403,"CONVERSATION_ACCESS_DENIED","You are not an active participant.");
       const stub=env.CONVERSATION_ROOMS.get(env.CONVERSATION_ROOMS.idFromName(conversation.conversation_key));
       const target=new URL("https://room/events");target.search=url.search;
@@ -672,6 +704,7 @@ export default {
     if(createCallMatch&&request.method==="POST"){
       const principal=await authenticate(request,env);if(!principal)return fail(401,"AUTHENTICATION_REQUIRED","Valid application session required.");
       const conversation=await getConversation(env,createCallMatch[1]);if(!conversation||conversation.status!=="ACTIVE")return fail(404,"CONVERSATION_NOT_FOUND","Conversation unavailable.");
+      if(!conversationScopeMatches(request,conversation))return fail(400,"CONVERSATION_SCOPE_MISMATCH","Provide the matching Mission ID or ORM identity header.");
       const resolved=await resolveMembership(env,conversation,principal);const member=resolved?.membership;if(!member||!member.can_voice)return fail(403,"CALL_NOT_PERMITTED","Voice calling is not permitted.");
       const payload=await request.json() as any;
       if(!["audio","video"].includes(payload.mode))return fail(400,"CALL_MODE_INVALID","Call mode must be audio or video.");
