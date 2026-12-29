@@ -733,7 +733,19 @@ export default {
       if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return fail(403,"ICC_OVERSIGHT_REQUIRED","Active ICC staff with AAL2 is required.");
       const missionId=url.searchParams.get("mission_id")||"";
       const ormIdentity=url.searchParams.get("orm_identity")||"";
-      if(Boolean(missionId)===Boolean(ormIdentity))return fail(400,"OVERSIGHT_SCOPE_REQUIRED","Provide exactly one canonical mission_id or orm_identity.");
+      const discoveryScope=url.searchParams.get("scope_type")||"";
+      if(discoveryScope==="ORM"&&!missionId&&!ormIdentity){
+        // Return only rooms within this ICC principal's authoritative jurisdiction.
+        const candidates=await supabaseRows<any>(env,"comms_conversations",
+          "select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity,created_at,updated_at&scope_type=eq.ORM&limit=200");
+        const permitted=[];
+        for(const conversation of candidates){
+          const identity=String(conversation.orm_identity||conversation.scope_key||"").toUpperCase();
+          if(validOrmIdentity(identity)&&await iccCanReadScope(env,principal,"ORM",identity))permitted.push(conversation);
+        }
+        return json({success:true,conversations:permitted},200,headers);
+      }
+      if(Boolean(missionId)===Boolean(ormIdentity))return fail(400,"OVERSIGHT_SCOPE_REQUIRED","Provide exactly one canonical mission_id or orm_identity, or request scope_type=ORM for jurisdiction-filtered discovery.");
       if(missionId&&!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","Mission ID is not canonical.");
       if(ormIdentity&&!validOrmIdentity(ormIdentity))return fail(400,"ORM_IDENTITY_INVALID","ORM identity is not canonical.");
       if(missionId&&request.headers.get("X-15D-Mission-ID")?.toUpperCase()!==missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","X-15D-Mission-ID must match the mission_id query.");
