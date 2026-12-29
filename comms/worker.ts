@@ -733,7 +733,23 @@ export default {
       if(principal.actor_type!=="ICC"||principal.aal!=="aal2"||!principal.actor_id)return fail(403,"ICC_OVERSIGHT_REQUIRED","Active ICC staff with AAL2 is required.");
       const missionId=url.searchParams.get("mission_id")||"";
       const ormIdentity=url.searchParams.get("orm_identity")||"";
-      if(Boolean(missionId)===Boolean(ormIdentity))return fail(400,"OVERSIGHT_SCOPE_REQUIRED","Provide exactly one canonical mission_id or orm_identity.");
+      const scopeTypeOnly=url.searchParams.get("scope_type")||"";
+      if(!missionId&&!ormIdentity&&scopeTypeOnly==="ORM"){
+        // The ICC inbox can discover every ORM room within the caller's
+        // authorised scope. Each result is independently permission-checked;
+        // this does not grant a regional operator global visibility.
+        const candidates=await supabaseRows<any>(env,"comms_conversations",
+          "select=id,conversation_key,scope_type,scope_key,channel_type,status,mission_id,orm_identity,created_at,updated_at&scope_type=eq.ORM&order=updated_at.desc&limit=100");
+        const conversations=[];
+        for(const candidate of candidates){
+          if(await iccCanReadScope(env,principal,"ORM",String(candidate.orm_identity||candidate.scope_key||""))){
+            conversations.push(candidate);
+          }
+        }
+        return json({success:true,conversations},200,headers);
+      }
+      if(Boolean(missionId)===Boolean(ormIdentity))return fail(400,"OVERSIGHT_SCOPE_REQUIRED","Provide exactly one canonical mission_id or orm_identity, or request scope_type=ORM for authorised ORM inbox discovery.");
+      if(scopeTypeOnly)return fail(400,"OVERSIGHT_SCOPE_INVALID","Only scope_type=ORM is supported for inbox discovery.");
       if(missionId&&!validMissionId(missionId))return fail(400,"MISSION_ID_INVALID","Mission ID is not canonical.");
       if(ormIdentity&&!validOrmIdentity(ormIdentity))return fail(400,"ORM_IDENTITY_INVALID","ORM identity is not canonical.");
       if(missionId&&request.headers.get("X-15D-Mission-ID")?.toUpperCase()!==missionId)return fail(400,"MISSION_SCOPE_HEADER_REQUIRED","X-15D-Mission-ID must match the mission_id query.");
